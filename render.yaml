@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: cape-oreo-backend
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server/app.py
+    envVars:
+      - key: JWT_SECRET
+        generateValue: true
+      - key: FRONTEND_URL
+        value: https://capeoreoinveting.redlightadammcinnis.workers.dev
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: ALLOW_DEMO
+        value: "0"
