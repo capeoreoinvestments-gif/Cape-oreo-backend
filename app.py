@@ -1,650 +1,245 @@
-"""
-Cape Oreo Investing - Backend v6 (REAL EMAIL + DEPOSITS/WITHDRAWALS + WALLETS)
-API-only backend for Cloudflare Workers frontend. Python + PyJWT + SQLite.
-Endpoints: /api/health, /api/email-status, /api/wallets, /api/auth/*,
- /api/deposit/request, /api/withdraw/request, /api/deposits, /api/withdrawals,
- /api/settings, /api/collection/<name>, /verify-email.html, /reset-password.html
-v5 only printed emails to logs. v6 sends via Resend.
-Deposits/withdrawals: step-by-step crypto flow. Bank = work in progress.
-Wallets editable from Editor via /api/settings (wallets + bankDeposit) or /api/wallets.
-"""
-import os, json, sqlite3, hashlib, hmac, secrets, time, random, string
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+# server/app.py — Cape Oreo Investing backend
+# Pure Python + PyJWT + SQLite. No framework required beyond PyJWT.
+# Run: PORT=3000 python3 server/app.py
+# Do NOT paste secrets — DB passwords, JWT secrets, private keys and API keys stay as env vars on the server only.
+import os, json, sqlite3, hashlib, hmac, secrets, smtplib
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from http.cookies import SimpleCookie
 from urllib.parse import urlparse, parse_qs
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError, URLError
-from datetime import datetime, timedelta, timezone
-try:
-    import jwt
-except ImportError:
-    raise SystemExit("Missing PyJWT. Run: pip install -r requirements.txt")
+import jwt  # PyJWT
 
-PORT = int(os.environ.get("PORT", "3000"))
-JWT_SECRET = os.environ.get("JWT_SECRET", "DEV-ONLY-CHANGE-ME-IN-PRODUCTION")
-FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://capeoreoinveting.redlightadammcinnis.workers.dev").rstrip("/")
-ALLOWED_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
-ALLOWED_ORIGINS.append(FRONTEND_URL)
-COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "1") == "1"
-ALLOW_DEMO = os.environ.get("ALLOW_DEMO", "0") == "1"
-RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
-FROM_EMAIL = os.environ.get("FROM_EMAIL", "onboarding@resend.dev").strip()
-FROM_NAME = os.environ.get("FROM_NAME", "Cape Oreo Investing").strip()
-SUPPORT_EMAIL = os.environ.get("SUPPORT_EMAIL", "capeoreoinvestments@gmail.com").strip()
-_here = os.path.dirname(os.path.abspath(__file__))
-_base = os.path.dirname(_here) if os.path.basename(_here) == "server" else _here
-DB_PATH = os.path.join(_base, "data", "cape_oreo.db")
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+# ---- CONFIG (updates automatically from Editor forms) ----
+SITE_NAME = "CAPE OREO"
+TAGLINE = "INVESTING"
+CONTACT_EMAIL = "capeoreoinvestments@gmail.com"
+SUPPORT_EMAIL = "capeoreoinvestments@gmail.com"
+FRONTEND_URL = "https://1investor.capeoreoinvestments.workers.dev"
+API_BASE_URL = "https://cape-oreo-backend-3.onrender.com"
+MAINTENANCE_MODE = False
+ALLOW_NEW_REGISTRATIONS = True
+TOKEN_EXPIRY_HOURS = 168  # 168 = 7 days
+PASSWORD_MIN_LENGTH = 8
+REQUIRE_EMAIL_VERIFICATION = True
+MAX_LOGIN_ATTEMPTS = 5
+CORS_ORIGINS = ["https://1investor.capeoreoinvestments.workers.dev"]
+GOLD_COLOR = "#FFD700"
+CYAN_COLOR = "#00E5FF"
+HERO_TITLE = "Your Money Should Work Harder Than You."
+HERO_SUBTITLE = "Gold keeps you safe. Crypto makes you rich. Cape Oreo does both — in one beautiful, balanced place."
+HERO_BUTTON_TEXT = "Start Investing →"
+HERO_BADGE = "THE #1 LUXURY WAY TO GROW MONEY IN 2026 • EST. 2021 • USA"
+FOOTER_TEXT = "Gold + Crypto. Balanced by design."
+RISK_DISCLOSURE = "Investing in gold & crypto involves risk, including possible loss of principal. Crypto is highly volatile. Past performance is not a guarantee."
+PLANS = [{"name":"Starter","min":500,"max":4999,"duration":"1 year","roi":150},{"name":"Growth","min":5000,"max":19999,"duration":"1 year","roi":300},{"name":"Premium","min":20000,"max":99999,"duration":"1 year","roi":600},{"name":"Elite","min":100000,"max":"","duration":"1 year","roi":1000}]
+PAYOUTS = [{"amount":178575,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/21a5df6557f00fd549af80cd9b0c11046b9aa6d2fb5c7bb84d38f341cd5a0b75/overview"},{"amount":40000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/25371c68416fc0cfa0afb91de99ef654f587d1d7055e937226cdbfe65ccecfd2/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/c7439dfae8c030d4c6bbc797dced0e4ef426e7f86dacf8c1b6df08a71b4076f3/overview"},{"amount":150000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/d5699989d7b9515f99a38595219f86dbdc86a3b4889dc0ab50106cacc856a654/overview"},{"amount":10000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/485ea9e4cd48cee50bf95869289d93946b9a592567d1ff5e6622305cfe5663ec/overview"},{"amount":30000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/a28f401caca16c92a7544e3b96158556765ef9118b5e1c8128cf99af8c5b741f/overview"},{"amount":150000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/72ce097aeeb4edbd7a87f18b8ebbe62621826d3265f21fe7aa90924f836c3b86/overview"},{"amount":124238,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/2e712ad4ea9ee6ed356a205eed561e26c70010d6d665651f24313cf0270b76a2/overview"},{"amount":56429,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/ec17765f7a3051e5f814a5fff7b188c3cbd98eacb365abdbb3e8c47e04cbb447/overview"},{"amount":95028,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/2eb55b95c8e381fc6adeaea738d04bdf68bc65bf0710c3af8de9a438a3a2e6e2/overview"},{"amount":100316,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/71162d8fd4ba91e275d6bc62e6e3ed3f927fcec68048a685e8e4bd1f2b1d78d1/overview"},{"amount":121934,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/dccf437d9772c4b6ec1fdba170e1610203cf3e786290722752e42a57e53f35c9/overview"},{"amount":80000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/bc0c1a62631c2c8379f0050582ce341918990f3fdea6c5bbdfb4bc7a7c48fbb8/overview"},{"amount":500000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/2c6bbf36d44e1a22fc9c9d8b5d3c2a8440107bed46184e2167114ea2435c0c76/overview"},{"amount":150000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/c478863cb20c200ba0f3343ff4026d77d55458158062f41655f1e1cdb71132a1/overview"},{"amount":253229,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/12ec805e38bedfcfdfd8bea533074d664398d6ce6e570b256e406513235f668a/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/8584f1189fcd5f940838574b7674d40dcaaf4820fc755d4455bf619eb29621b6/overview"},{"amount":150000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/8b3aa542ea146f9f8ffa509bcb1c59ba351fbb83c5d05258af473434ca425722/overview"},{"amount":307400,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/1fc7b27a74a4db6c143596ac3c7ccca44201cf79053d82884d9118fa5483ba03/overview"},{"amount":1500000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.io/transaction/37f19db0e7fa99c0a166815ead94aa6e1b90dc46bccdf353b834693201f2581a/overview"},{"amount":249000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/91db546e2e88b525d6102d11926b94a11802a0c508dc6a5d26497a9b54c0df1b/overview"},{"amount":292000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/e519f17dab675ff6d31966d8c810d6662aa7fb394c97ef5b02980f6433d11bc2/overview"},{"amount":106104,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/f1917bddcc847007e2cb986f042b362003a770f8b32bc6dfece1a6c66255fead/overview"},{"amount":40000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/9703ee14cbf72d8bd7fea0fb9d2473d002870d309681c2a0d0689fc544cca958/overview"},{"amount":210000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/1c09084b3b50a25e3db9853261501c0ead8e1134b016e922c55f87505f6d9474/overview"},{"amount":87865,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/56ffd76b7511b21021a90e343fe90adc19c705d8b1065ea1703a9134f25df202/overview"},{"amount":180000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/a81f1fb7ebd3cfa744eb159c2806c2b542b8280da2469acf776c63022be79605/overview"},{"amount":33000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/0de1dd76f9dcd31b7663528852b7c2358c8af4cd4673856720afa8e7c8ce3d06/overview"},{"amount":368019,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/15e257e8843b0936be815144282673fc54079ad755ac959a05bb390dc42340b1/overview"},{"amount":190000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/b72441eff73f8c24f98e752770fd93ad14bdc56a039cc376dbee92316319a1e9/overview"},{"amount":300618,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/746c084de23edb2981a78d1fc08b16d3afd7eb8eae4a9cf42c64d45b2e0a42d7/overview"},{"amount":75000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/1f9ea3f8f41bbca493ec64f28352f627254e39f88597960b0197115577df4484/overview"},{"amount":50595,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/68068b869278660fc625aedad9db4c9722f32aa5ad0dc39aa028117d661c95a0/overview"},{"amount":260000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/9fd60892b352a63311d79786c72b762d3fec1a941f2be44571b27988c2c99892/overview"},{"amount":405122,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/4e21c23c43998f3d7fe5012b57faceb625dfe6da2dbcdfaa8c0be73b1fe1317b/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/ef290d14853bc9bf09273a3193e4250a1e66aa6c87d44986dbd2c18f20df6dde/overview"},{"amount":300000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/8c7a24f31cf4044433082088ca3ebbeaf339f00d116d5e9d0b093268c6adb397/overview"},{"amount":102472,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/fa865f1b54e58caa42a2a564af047e266fa03bab67ab1ca90f9c0cd4954833b6/overview"},{"amount":129000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/25fa73d24ce47aa204f844ad321a18179dd0463cb5b133b40c37ee4a4df7d0b0/overview"},{"amount":169998,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/374f995616fd8503386cd913e9e3aff674b768ee3c47fb04586aaf44ad02f702/overview"},{"amount":80000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/6cc883384031348563e5718959b838d1c76315a59ab7b99dcf312a65ea38f207/overview"},{"amount":100007,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/12d513a12e5856fb2184cdca997f93698f830837f7a6b59958f94dfe4505e25e/overview"},{"amount":230049,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/c822f88e12c8b8718bee46fb09810fb96b77d7828c790fcd0b7604e311503cd4/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/0f621c56b743294849287aa1754ef56d477568ad2a039a22fcd4861ea222807f/overview"},{"amount":50000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/d33ce1c6bae9bdae93b7462e3b95e1520546a01794615a8c4646cd0eea2ae854/overview"},{"amount":58380,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/634181c8c5bb7d3a48ea48f6f92e75e0e6b54ed4c79ab0ef7545a24ff7e3511c/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/85af7686b079f87aa3ba5fbc6046ad377d75566ce2e99874c98e272d3ada0141/overview"},{"amount":66000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/036bfa42221daff27d42bc27cdbe437844353bbbccb3f05e54375f0d4eba600c/overview"},{"amount":175613,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/89353e5b24ad042899a89861b65e9937195e9519b0235bc0086be762ba1d6ae6/overview"},{"amount":215000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/15ed859ae29b049929e29df1136373f3c339c7effebf3f3ef2291acf0b5c613e/overview"},{"amount":160221,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/57676fca0d6ea83805e9c19e690a0f588eff3d3213fd7f8b1e3093d3120cf431/overview"},{"amount":100000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/f2e43bbe6d03265685b7509b71840ee5996f806a708249bc91a1ab247da45317/overview"},{"amount":587520,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/a396dc88b55b362fb946a534c7d1f29f0651d465b8391f890e2744eee94611c7/overview"},{"amount":15000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/ea072665b0f3d8744132957b942ec1ba64cc40c47d27843ec67bf090647769e2/overview"},{"amount":15000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/ceb21f95aef2865d14dbc40e5097178f50a4fdf6149bf7981dd4aff64027b25d/overview"},{"amount":15600,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/ea08b073e7451106ff197ec9d6c89a5bb5afedc077069bfe42cc1ccc5b779d9b/overview"},{"amount":30000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/11293a588a126d863bfe9f3afa18732b2ba6eecda0bcd5477cc68be1a2b36f12/overview"},{"amount":33580,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/4888b037e7484820e53df31f2548f633e5d0b37a7a4787b5cdc418fbf81b6134/overview"},{"amount":45100,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/3669494a53c5b0be033193f6a253264a163db3ce16fb4bff5255318b5e4a1976/overview"},{"amount":49000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/9041f7c8f294bd4e0873325f03c3d9f6d382db3ed776493005d6292046c96abf/overview"},{"amount":63499,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/19c1a91a3a42d2f63f3ab601aed431eab8e5f31b62b55b3fa7771a37250d0275/overview"},{"amount":75000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/0adda6dfbd92825af6f779b811fb2a0c3e57202816ad13a5bda1c9755ad82501/overview"},{"amount":100001,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/29b28a1649676331daaaca6632c38035146088ac53860af28057cdf09f52590c/overview"},{"amount":151151,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/62112f94829b86fd79bd923cd0e87bbd8430ccca3dab93fa1c322d457390c2d0/overview"},{"amount":183000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/2ca0ab99f91c34458acdb7c136dd091d6e0949c095f497325fad22fdc0b965f8/overview"},{"amount":250000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/b533ee1fbcf235594523579cb72b957c8e2f0d4c2899692178106247e4f95f87/overview"},{"amount":399999,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/058153c5f94cd43d15a3ad5b7d4ebea80ba3473253b99ec8c88ab5a99c8e48eb/overview"},{"amount":480000,"status":"SUCCESSFULLY PAID","url":"https://tronscan.org/transaction/d3df56a3a6c50b607c4a04d725c8cd6116f633415a08c7de5e66c5dbf52c6d52/overview"}]
+
+# ---- Secrets + paths (env vars only) ----
+JWT_SECRET = os.environ.get("JWT_SECRET", "change-me-in-production")
+DATABASE_PATH = "data/cape_oreo.db"
+PBKDF2_ITERATIONS = 310000
+SALT_BYTES = 16
+JWT_ALGORITHM = "HS256"
+TOKEN_EXPIRY = timedelta(hours=TOKEN_EXPIRY_HOURS)
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    os.makedirs("data", exist_ok=True)
+    db = sqlite3.connect(DATABASE_PATH)
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT UNIQUE, password_hash TEXT, salt TEXT, email_verified INTEGER DEFAULT 0, verification_token TEXT, reset_token TEXT, created_at TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT, data TEXT, created_at TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS deposits (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, amount REAL, currency TEXT, method TEXT, reference TEXT, status TEXT, created_at TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, amount REAL, currency TEXT, method TEXT, destination TEXT, reference TEXT, status TEXT, created_at TEXT)")
+    db.commit()
+    return db
 
-def gen_referral():
-    return "CAPE-" + "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+def hash_password(password):
+    salt = secrets.token_bytes(SALT_BYTES)  # 16-byte salt
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)  # PBKDF2-HMAC-SHA256 310k iterations
+    return dk.hex(), salt.hex()
 
-def hash_password(password, salt):
-    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 310000).hex()
-
-def verify_password(password, salt_hex, expected_hex):
-    return hmac.compare_digest(hash_password(password, bytes.fromhex(salt_hex)), expected_hex)
-
-DEFAULT_WALLETS = [
-    {"id":"usdt-trc20","name":"Tether","symbol":"USDT","network":"TRON (TRC20)","address":"","enabled":True,"minDeposit":500,"note":"Send only USDT on TRON (TRC20)."},
-    {"id":"usdt-erc20","name":"Tether","symbol":"USDT","network":"Ethereum (ERC20)","address":"","enabled":True,"minDeposit":500,"note":"Send only USDT on Ethereum (ERC20)."},
-    {"id":"btc","name":"Bitcoin","symbol":"BTC","network":"Bitcoin","address":"","enabled":True,"minDeposit":500,"note":"Send only BTC on Bitcoin network."},
-    {"id":"eth","name":"Ethereum","symbol":"ETH","network":"Ethereum (ERC20)","address":"","enabled":True,"minDeposit":500,"note":"Send only ETH on Ethereum."},
-    {"id":"bnb","name":"BNB","symbol":"BNB","network":"BNB Smart Chain (BEP20)","address":"","enabled":True,"minDeposit":500,"note":"Send only BNB on BSC (BEP20)."},
-    {"id":"ltc","name":"Litecoin","symbol":"LTC","network":"Litecoin","address":"","enabled":False,"minDeposit":500,"note":"Send only LTC on Litecoin."},
-    {"id":"sol","name":"Solana","symbol":"SOL","network":"Solana","address":"","enabled":False,"minDeposit":500,"note":"Send only SOL on Solana."},
-    {"id":"xrp","name":"XRP","symbol":"XRP","network":"XRP Ledger","address":"","enabled":False,"minDeposit":500,"note":"Send only XRP. Check memo/tag if shown."},
-]
-DEFAULT_BANK = {"enabled":False,"status":"work in progress","bankName":"","accountName":"","accountNumber":"","routing":"","note":"Bank deposit is still a work in progress. Please use crypto deposit for now. Bank deposit will be enabled soon."}
-
-def init_db():
-    conn = get_db()
-    conn.execute("""CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, salt TEXT NOT NULL, email_verified INTEGER DEFAULT 0, verification_token TEXT, reset_token TEXT, reset_expires INTEGER, referral_code TEXT, created_at INTEGER NOT NULL)""")
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(users)")]
-    if "referral_code" not in cols:
-        conn.execute("ALTER TABLE users ADD COLUMN referral_code TEXT")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
-    conn.execute("""CREATE TABLE IF NOT EXISTS site_settings (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL, owner_hash TEXT, updated_at INTEGER NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS collections (collection TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (collection, id))""")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_collections_collection ON collections(collection)")
-    conn.execute("""CREATE TABLE IF NOT EXISTS email_log (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT, sent_at INTEGER NOT NULL, resend_id TEXT, status TEXT)""")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_email_log ON email_log(email, kind, ref)")
-    conn.execute("""CREATE TABLE IF NOT EXISTS deposits (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE NOT NULL, email TEXT NOT NULL, name TEXT, wallet_id TEXT, currency TEXT, network TEXT, amount REAL, tx_hash TEXT, note TEXT, deposit_address TEXT, status TEXT DEFAULT 'Pending', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS withdrawals (id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE NOT NULL, email TEXT NOT NULL, name TEXT, wallet_id TEXT, currency TEXT, network TEXT, amount REAL, to_address TEXT, note TEXT, status TEXT DEFAULT 'Pending', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)""")
-    conn.commit()
-    for r in conn.execute("SELECT id FROM users WHERE referral_code IS NULL OR referral_code=''").fetchall():
-        conn.execute("UPDATE users SET referral_code=? WHERE id=?", (gen_referral(), r["id"]))
-    conn.commit()
-    if ALLOW_DEMO:
-        row = conn.execute("SELECT id FROM users WHERE email=?", ("demo@capeoreo.com",)).fetchone()
-        if not row:
-            salt = secrets.token_bytes(16)
-            conn.execute("INSERT INTO users (name,email,password_hash,salt,email_verified,referral_code,created_at) VALUES (?,?,?,?,1,?,?)", ("Demo User", "demo@capeoreo.com", hash_password("demo1234", salt), salt.hex(), gen_referral(), int(time.time())))
-            conn.commit()
-    else:
-        conn.execute("DELETE FROM users WHERE email=?", ("demo@capeoreo.com",))
-        conn.commit()
-    conn.close()
+def check_password(password, stored_hash, salt_hex):
+    if salt_hex == "sha256":
+        return hmac.compare_digest(hashlib.sha256(password.encode()).hexdigest(), stored_hash)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), PBKDF2_ITERATIONS)
+    return hmac.compare_digest(dk.hex(), stored_hash)
 
 def make_jwt(user_id, email):
-    exp = datetime.now(timezone.utc) + timedelta(days=7)
-    return jwt.encode({"sub": str(user_id), "email": email, "exp": exp}, JWT_SECRET, algorithm="HS256")
+    now = datetime.now(timezone.utc)
+    payload = {"sub": str(user_id), "email": email, "iat": now, "exp": now + TOKEN_EXPIRY}  # JWT HS256, 7-day expiry
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
-def decode_jwt(token):
+def set_auth_cookie(handler, token):
+    cookie = f"cape_oreo_token={token}; HttpOnly; Path=/; SameSite=Lax; Max-Age={TOKEN_EXPIRY_HOURS * 3600}"  # httpOnly + SameSite=Lax cookie
+    handler.send_header("Set-Cookie", cookie)
+
+def clear_auth_cookie(handler):
+    handler.send_header("Set-Cookie", "cape_oreo_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0")
+
+def send_email(to_email, subject, body, link=None):
+    # Dev version: prints + returns devLink. Replace with real SMTP in production.
+    dev_link = link or ""
+    print(f"[DEV EMAIL] To: {to_email} | Subject: {subject} | Link: {dev_link}")
+    print(body)
+    return {"sent": False, "dev": True, "devLink": dev_link}
+
+def current_user(handler):
+    cookie = SimpleCookie(handler.headers.get("Cookie", ""))
+    morsel = cookie.get("cape_oreo_token")
+    if not morsel:
+        return None
     try:
-        return jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        payload = jwt.decode(morsel.value, JWT_SECRET, algorithms=[JWT_ALGORITHM])
     except Exception:
         return None
-
-def get_settings_row(conn):
-    try:
-        return conn.execute("SELECT data, owner_hash, updated_at FROM site_settings WHERE id=1").fetchone()
-    except Exception:
-        return None
-
-def get_wallets_and_bank(conn):
-    row = get_settings_row(conn)
-    wallets = [dict(w) for w in DEFAULT_WALLETS]
-    bank = dict(DEFAULT_BANK)
-    if row:
-        try:
-            s = json.loads(row["data"] or "{}")
-            if isinstance(s.get("wallets"), list) and s.get("wallets"):
-                wallets = s["wallets"]
-            elif isinstance(s.get("depositWallets"), list) and s.get("depositWallets"):
-                wallets = s["depositWallets"]
-            if isinstance(s.get("bankDeposit"), dict):
-                bank = {**DEFAULT_BANK, **s["bankDeposit"]}
-            elif isinstance(s.get("site"), dict) and isinstance(s["site"].get("bankDeposit"), dict):
-                bank = {**DEFAULT_BANK, **s["site"]["bankDeposit"]}
-        except Exception:
-            pass
-    return wallets, bank
-
-def public_user(row):
-    return {"id": row["id"], "name": row["name"], "email": row["email"], "emailVerified": bool(row["email_verified"]), "referralCode": row["referral_code"], "createdAt": row["created_at"]}
-
-# ===== EMAIL via Resend =====
-def _email_html(title, name, body_html, button_text, button_link, footer_note=""):
-    safe = (name or "there").replace("<","").replace(">","")
-    return f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#020617;font-family:system-ui,sans-serif;"><div style="max-width:560px;margin:0 auto;padding:24px;"><div style="background:#0f172a;border:1px solid #1e293b;border-radius:20px;padding:28px;text-align:center;"><div style="font-size:28px;font-weight:900;color:#fff;">CAPE <span style="color:#f59e0b;">OREO</span></div><div style="color:#94a3b8;font-size:12px;letter-spacing:2px;">INVESTING</div><h1 style="color:#fff;font-size:22px;margin:24px 0 8px;">{title}</h1><p style="color:#cbd5e1;font-size:15px;">Hi {safe},</p><div style="color:#cbd5e1;font-size:15px;line-height:1.6;text-align:left;">{body_html}</div><a href="{button_link}" style="display:inline-block;margin:24px 0 8px;background:#f59e0b;color:#020617;font-weight:800;text-decoration:none;padding:14px 28px;border-radius:999px;">{button_text}</a><p style="color:#64748b;font-size:12px;word-break:break-all;">If the button doesn't work, copy this link:<br><a href="{button_link}" style="color:#f59e0b;">{button_link}</a></p><p style="color:#64748b;font-size:12px;">{footer_note or "If you didn't request this, ignore this email."}<br>Questions? {SUPPORT_EMAIL}</p></div><p style="text-align:center;color:#475569;font-size:11px;">© Cape Oreo Investing</p></div></body></html>"""
-
-def _email_text(title, name, body_text, link):
-    return f"{title}\n\nHi {name or 'there'},\n\n{body_text}\n\nLink:\n{link}\n\nIf you didn't request this, ignore it.\nQuestions? {SUPPORT_EMAIL}\n\n© Cape Oreo Investing"
-
-def send_via_resend(to, subject, html, text):
-    if not RESEND_API_KEY:
-        print(f"\n[EMAIL-SKIP] No RESEND_API_KEY. Would send to {to}: {subject}\n")
-        return (False, "RESEND_API_KEY not set")
-    payload = {"from": f"{FROM_NAME} <{FROM_EMAIL}>", "to": [to], "subject": subject, "html": html, "text": text}
-    req = Request("https://api.resend.com/emails", data=json.dumps(payload).encode(), headers={"Authorization": f"Bearer {RESEND_API_KEY}", "Content-Type": "application/json"}, method="POST")
-    try:
-        with urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode() or "{}")
-            rid = data.get("id","")
-            print(f"[EMAIL-SENT] to={to} subject={subject} id={rid}")
-            return (True, rid)
-    except HTTPError as e:
-        try: err = e.read().decode()
-        except Exception: err = str(e)
-        print(f"[EMAIL-FAILED] to={to} HTTP {e.code}: {err[:300]}")
-        return (False, f"Resend HTTP {e.code}: {err[:300]}")
-    except Exception as e:
-        print(f"[EMAIL-FAILED] to={to} {e}")
-        return (False, str(e)[:300])
-
-def _log_email(conn, email, kind, ref, ok, rid):
-    try:
-        conn.execute("INSERT INTO email_log (email, kind, ref, sent_at, resend_id, status) VALUES (?,?,?,?,?,?)", (email.lower(), kind, ref or "", int(time.time()), rid or "", "sent" if ok else "failed"))
-        conn.commit()
-    except Exception as e:
-        print(f"[EMAIL-LOG-FAILED] {e}")
-
-def _already_sent(conn, email, kind, ref):
-    try:
-        return conn.execute("SELECT id FROM email_log WHERE email=? AND kind=? AND ref=? AND status='sent'", (email.lower(), kind, ref or "")).fetchone() is not None
-    except Exception:
-        return False
-
-def send_verification_email(conn, to, name, link):
-    html = _email_html("Verify your Cape Oreo email", name, "<p>Thanks for creating your Cape Oreo account. Please verify your email to activate your account and access your dashboard.</p>", "Verify My Email", link, "This link was sent when you registered.")
-    text = _email_text("Verify your Cape Oreo email", name, "Thanks for creating your account. Please verify your email.", link)
-    ok, rid = send_via_resend(to, "Verify your Cape Oreo email", html, text)
-    _log_email(conn, to, "verification", link, ok, rid)
-    return ok, rid
-
-def send_welcome_email(conn, to, name, ref=""):
-    if _already_sent(conn, to, "welcome", ref or to):
-        return (True, "already-sent")
-    html = _email_html("Welcome to Cape Oreo", name, "<p>Your email is now verified and your account is active.</p><p>You can now sign in, choose your level, track your portfolio, and invite friends with your referral code.</p>", "Go to My Dashboard", FRONTEND_URL, "Welcome aboard.")
-    text = _email_text("Welcome to Cape Oreo", name, "Your email is verified and your account is active.", FRONTEND_URL)
-    ok, rid = send_via_resend(to, "Welcome to Cape Oreo - Your account is active", html, text)
-    _log_email(conn, to, "welcome", ref or to, ok, rid)
-    return ok, rid
-
-def send_reset_email(conn, to, name, link):
-    html = _email_html("Reset your Cape Oreo password", name, "<p>We received a request to reset your password. Click below to set a new password. This link expires in 1 hour.</p>", "Reset My Password", link, "If you didn't request this, ignore it.")
-    text = _email_text("Reset your Cape Oreo password", name, "Reset request received. Link expires in 1 hour.", link)
-    ok, rid = send_via_resend(to, "Reset your Cape Oreo password", html, text)
-    _log_email(conn, to, "password_reset", link, ok, rid)
-    return ok, rid
-
-def send_registration_received_email(conn, to, name, plan="", ref=""):
-    if _already_sent(conn, to, "registration_received", ref or to):
-        return (True, "already-sent")
-    plan_line = f"<p><strong>Plan / Interest:</strong> {plan}</p>" if plan else ""
-    html = _email_html("Registration received - Cape Oreo", name, f"<p>Thanks for registering. We've received your registration and our team will review it.</p>{plan_line}", "Visit Cape Oreo", FRONTEND_URL, "This confirms we received your registration form.")
-    text = _email_text("Registration received - Cape Oreo", name, "Thanks for registering. We received it and will review it.", FRONTEND_URL)
-    ok, rid = send_via_resend(to, "Registration received - Cape Oreo Investing", html, text)
-    _log_email(conn, to, "registration_received", ref or to, ok, rid)
-    return ok, rid
-
-def send_deposit_email(conn, to, name, ref, amount, currency, network, status="received"):
-    if status == "received":
-        subj = f"Deposit received ({ref}) - Cape Oreo"
-        body = f"<p>We received your deposit request <strong>{ref}</strong> for <strong>${amount:,.2f} in {currency} ({network})</strong>.</p><p>Status: <strong>Pending review</strong>. Our team will verify your transaction and credit your account. You will get another email once it is confirmed.</p>"
-        txt = f"We received your deposit {ref} for ${amount} in {currency} ({network}). Status: Pending review."
-    else:
-        subj = f"Deposit {status} ({ref}) - Cape Oreo"
-        body = f"<p>Your deposit <strong>{ref}</strong> is now <strong>{status}</strong>.</p>"
-        txt = f"Your deposit {ref} is now {status}."
-    html = _email_html("Deposit update - Cape Oreo", name, body, "Go to My Dashboard", FRONTEND_URL)
-    text = _email_text("Deposit update - Cape Oreo", name, txt, FRONTEND_URL)
-    ok, rid = send_via_resend(to, subj, html, text)
-    _log_email(conn, to, f"deposit_{status}", ref, ok, rid)
-    # Also alert support so owner sees it without opening dashboard
-    try:
-        if SUPPORT_EMAIL and SUPPORT_EMAIL.lower() != to.lower():
-            send_via_resend(SUPPORT_EMAIL, f"New deposit {ref} - {to} - ${amount} {currency}", _email_html("New deposit request", "Cape Oreo Team", f"<p>New deposit: {ref}<br>User: {to} ({name})<br>Amount: ${amount} {currency} ({network})<br>Status: Pending</p>", "Open Dashboard", FRONTEND_URL), f"New deposit {ref} from {to} ${amount} {currency}")
-    except Exception as e:
-        print(f"[DEPOSIT-ALERT-FAILED] {e}")
-    return ok, rid
-
-def send_withdraw_email(conn, to, name, ref, amount, currency, to_addr, status="requested"):
-    if status == "requested":
-        subj = f"Withdrawal requested ({ref}) - Cape Oreo"
-        body = f"<p>We received your withdrawal request <strong>{ref}</strong> for <strong>${amount:,.2f} in {currency}</strong> to <strong>{to_addr}</strong>.</p><p>Status: <strong>Pending review</strong>. You will get another email once it is processed.</p><p>If you did not request this, contact us immediately at {SUPPORT_EMAIL}.</p>"
-        txt = f"We received your withdrawal {ref} for ${amount} {currency} to {to_addr}. Pending."
-    else:
-        subj = f"Withdrawal {status} ({ref}) - Cape Oreo"
-        body = f"<p>Your withdrawal <strong>{ref}</strong> is now <strong>{status}</strong>.</p>"
-        txt = f"Your withdrawal {ref} is now {status}."
-    html = _email_html("Withdrawal update - Cape Oreo", name, body, "Go to My Dashboard", FRONTEND_URL)
-    text = _email_text("Withdrawal update - Cape Oreo", name, txt, FRONTEND_URL)
-    ok, rid = send_via_resend(to, subj, html, text)
-    _log_email(conn, to, f"withdraw_{status}", ref, ok, rid)
-    try:
-        if SUPPORT_EMAIL and SUPPORT_EMAIL.lower() != to.lower():
-            send_via_resend(SUPPORT_EMAIL, f"New withdrawal {ref} - {to} - ${amount} {currency}", _email_html("New withdrawal request", "Cape Oreo Team", f"<p>New withdrawal: {ref}<br>User: {to} ({name})<br>Amount: ${amount} {currency}<br>To: {to_addr}<br>Status: Pending</p>", "Open Dashboard", FRONTEND_URL), f"New withdrawal {ref} from {to} ${amount} {currency} to {to_addr}")
-    except Exception as e:
-        print(f"[WITHDRAW-ALERT-FAILED] {e}")
-    return ok, rid
-
-def send_email(to, subject, link):
-    html = _email_html(subject, "", "<p>Please open the link below to continue.</p>", "Continue", link)
-    text = _email_text(subject, "", "Please open the link below.", link)
-    ok, rid = send_via_resend(to, subject, html, text)
-    print(f"[EMAIL] To: {to} Subject: {subject} Link: {link} sent={ok}")
-    return link
+    db = get_db()
+    row = db.execute("SELECT id, name, email, email_verified FROM users WHERE id = ?", (payload.get("sub"),)).fetchone()
+    db.close()
+    return dict(row) if row else None
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a): print(f"[{self.command}] {self.path}")
-    def _cors_origin(self):
-        origin = (self.headers.get("Origin") or "").rstrip("/")
-        if origin in ALLOWED_ORIGINS: return origin
-        if origin.endswith(".workers.dev") or "capeoreo" in origin: return origin
-        return ALLOWED_ORIGINS[0] if ALLOWED_ORIGINS else "*"
-    def _send(self, status, body, ctype="application/json", cookie=None):
-        data = body.encode() if isinstance(body, str) else body
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Access-Control-Allow-Origin", self._cors_origin())
+    def _cors_headers(self):
+        origin = self.headers.get("Origin", "")
+        allowed = list(CORS_ORIGINS) if CORS_ORIGINS else [FRONTEND_URL]
+        allow_origin = origin if origin in allowed else (FRONTEND_URL if FRONTEND_URL else "*")
+        self.send_header("Access-Control-Allow-Origin", allow_origin)
         self.send_header("Access-Control-Allow-Credentials", "true")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Owner-Hash")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Vary", "Origin")
-        if cookie: self.send_header("Set-Cookie", cookie)
+    def _json(self, status, data):
+        body = json.dumps(data).encode()
+        self.send_response(status)
+        self._cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(data)
-    def _json(self):
+        self.wfile.write(body)
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def _body(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
         try:
-            ln = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(ln) if ln else b"{}"
             return json.loads(raw.decode() or "{}")
-        except Exception: return {}
-    def _user_from_cookie(self):
-        cookie = SimpleCookie(self.headers.get("Cookie") or "")
-        morsel = cookie.get("cape_oreo_token")
-        if not morsel: return None
-        payload = decode_jwt(morsel.value)
-        if not payload: return None
-        conn = get_db()
-        row = conn.execute("SELECT * FROM users WHERE id=?", (int(payload["sub"]),)).fetchone()
-        conn.close()
-        return row
-    def _set_cookie(self, token):
-        secure = "; Secure" if COOKIE_SECURE else ""
-        return f"cape_oreo_token={token}; HttpOnly; Path=/; Max-Age={7*24*3600}; SameSite=None{secure}"
-    def _clear_cookie(self):
-        secure = "; Secure" if COOKIE_SECURE else ""
-        return f"cape_oreo_token=; HttpOnly; Path=/; Max-Age=0; SameSite=None{secure}"
-    def do_OPTIONS(self): self._send(204, "")
+        except Exception:
+            return {}
     def do_GET(self):
-        parsed = urlparse(self.path); path = parsed.path; qs = parse_qs(parsed.query)
-        if path in ("/", "/api/health"):
-            return self._send(200, json.dumps({"success": True, "status": "ok", "frontend": FRONTEND_URL, "emailConfigured": bool(RESEND_API_KEY), "fromEmail": FROM_EMAIL}))
-        if path == "/api/email-status":
-            return self._send(200, json.dumps({"success": True, "emailConfigured": bool(RESEND_API_KEY), "fromEmail": FROM_EMAIL, "fromName": FROM_NAME, "provider": "Resend", "note": "If false, set RESEND_API_KEY in Render. If fromEmail is onboarding@resend.dev, Resend only delivers to your own Resend account email - verify your domain for real investors."}))
-        if path == "/api/wallets":
-            conn = get_db()
-            try:
-                wallets, bank = get_wallets_and_bank(conn)
-                public = []
-                for w in wallets:
-                    public.append({"id": w.get("id"), "name": w.get("name"), "symbol": w.get("symbol"), "network": w.get("network"), "address": w.get("address",""), "enabled": bool(w.get("enabled", True)), "minDeposit": w.get("minDeposit", 500), "note": w.get("note","")})
-                return self._send(200, json.dumps({"success": True, "wallets": public, "bankDeposit": bank}))
-            finally: conn.close()
-        if path == "/verify-email.html":
-            token = qs.get("token", [""])[0]
-            conn = get_db()
-            try:
-                row = conn.execute("SELECT * FROM users WHERE verification_token=?", (token,)).fetchone()
-                if row:
-                    conn.execute("UPDATE users SET email_verified=1, verification_token=NULL WHERE id=?", (row["id"],)); conn.commit()
-                    msg = f"Email verified for {row['email']}. You can now sign in."
-                    try: send_welcome_email(conn, row["email"], row["name"], ref=row["email"])
-                    except Exception as e: print(f"[WELCOME-FAILED] {e}")
-                else: msg = "Invalid or expired verification link."
-            finally: conn.close()
-            html = f"<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Verify Email - Cape Oreo</title><style>body{{font-family:system-ui;background:#020617;color:#fff;display:flex;justify-content:center;padding:40px}} .card{{background:#fff;color:#0f172a;padding:28px;border-radius:20px;max-width:480px}}</style></head><body><div class='card'><h1>Email verification</h1><p>{msg}</p><p><a href='{FRONTEND_URL}'>Go to Cape Oreo</a></p></div></body></html>"
-            return self._send(200, html, "text/html")
-        if path == "/reset-password.html":
-            token = qs.get("token", [""])[0]
-            html = f"""<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Reset Password - Cape Oreo</title><style>body{{font-family:system-ui;background:#020617;color:#fff;display:flex;justify-content:center;padding:40px}} .card{{background:#fff;color:#0f172a;padding:28px;border-radius:20px;max-width:480px;width:100%}} input{{width:100%;padding:12px;margin:8px 0;border:1px solid #cbd5e1;border-radius:10px;box-sizing:border-box}} button{{width:100%;padding:12px;background:#f59e0b;border:0;border-radius:10px;font-weight:800;cursor:pointer}} #msg{{margin-top:12px;font-size:14px}}</style></head><body><div class='card'><h1>Reset your password</h1><p>Enter a new password (at least 8 characters).</p><input id='pw' type='password' placeholder='New password'><input id='pw2' type='password' placeholder='Confirm'><button onclick='go()'>Update password</button><div id='msg'></div><p><a href='{FRONTEND_URL}'>Back to Cape Oreo</a></p></div><script>async function go(){{const a=document.getElementById('pw').value;const b=document.getElementById('pw2').value;const m=document.getElementById('msg');if(a!==b){{m.textContent='Passwords do not match.';return}}if(a.length<8){{m.textContent='Password must be at least 8 characters.';return}}m.textContent='Updating...';try{{const r=await fetch('/api/auth/reset-password',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{token:'{token}',newPassword:a}})}});const j=await r.json();m.textContent=j.message||(j.success?'Password updated. Please sign in.':'Failed.');}}catch(e){{m.textContent='Network error.';}}}}</script></body></html>"""
-            return self._send(200, html, "text/html")
-        if path == "/api/settings":
-            conn = get_db()
-            try:
-                row = conn.execute("SELECT data, owner_hash, updated_at FROM site_settings WHERE id=1").fetchone()
-                if not row: return self._send(200, json.dumps({"success": True, "settings": None, "updatedAt": None}))
-                try:
-                    settings = json.loads(row["data"])
-                    if isinstance(settings, dict):
-                        if isinstance(settings.get("site"), dict): settings["site"]["allowNewRegistrations"] = True
-                        if "allowNewRegistrations" in settings: settings["allowNewRegistrations"] = True
-                        if "wallets" not in settings and "depositWallets" not in settings:
-                            w,b = get_wallets_and_bank(conn); settings["wallets"] = w; settings["bankDeposit"] = b
-                except Exception: settings = None
-                return self._send(200, json.dumps({"success": True, "settings": settings, "updatedAt": row["updated_at"]}))
-            finally: conn.close()
-        if path == "/api/auth/me":
-            row = self._user_from_cookie()
-            if not row: return self._send(401, json.dumps({"success": False, "message": "Not authenticated"}))
-            return self._send(200, json.dumps({"success": True, "user": public_user(row)}))
-        if path in ("/api/deposits", "/api/withdrawals"):
-            conn = get_db()
-            try:
-                email_q = (qs.get("email", [""])[0] or "").strip().lower()
-                user_row = self._user_from_cookie()
-                if user_row: email_q = user_row["email"]
-                table = "deposits" if path == "/api/deposits" else "withdrawals"
-                if email_q:
-                    rows = conn.execute(f"SELECT * FROM {table} WHERE email=? ORDER BY created_at DESC", (email_q,)).fetchall()
-                else:
-                    rows = conn.execute(f"SELECT * FROM {table} ORDER BY created_at DESC LIMIT 200").fetchall()
-                out = []
-                for r in rows:
-                    d = dict(r)
-                    out.append(d)
-                return self._send(200, json.dumps({"success": True, "records": out}))
-            finally: conn.close()
-        if path.startswith("/api/collection/"):
-            parts = path.split("/")
-            if len(parts) == 4 and parts[3]:
-                cname = parts[3]
-                allowed = {"cape-oreo-terminal-accounts","cape-oreo-registrations","cape-oreo-referrals","cape-oreo-contact-messages","cape-oreo-kyc","cape-oreo-transactions","cape-oreo-session","cape-oreo-visitor-view","cape-oreo-deposits","cape-oreo-withdrawals"}
-                if cname not in allowed: return self._send(400, json.dumps({"success": False, "message": "collection not allowed"}))
-                conn = get_db()
-                try:
-                    rows = conn.execute("SELECT id, value FROM collections WHERE collection=? ORDER BY updated_at ASC", (cname,)).fetchall()
-                    recs = []
-                    for r in rows:
-                        try: v = json.loads(r["value"])
-                        except Exception: v = {}
-                        recs.append({"id": r["id"], "value": v})
-                    return self._send(200, json.dumps({"success": True, "records": recs}))
-                finally: conn.close()
-        return self._send(404, json.dumps({"success": False, "message": "Not found"}))
-    def do_DELETE(self):
-        parsed = urlparse(self.path); path = parsed.path; conn = get_db()
-        try:
-            if path.startswith("/api/collection/"):
-                parts = path.split("/")
-                if len(parts) == 5 and parts[3] and parts[4]:
-                    cname = parts[3]; rid = parts[4]
-                    allowed = {"cape-oreo-terminal-accounts","cape-oreo-registrations","cape-oreo-referrals","cape-oreo-contact-messages","cape-oreo-kyc","cape-oreo-transactions","cape-oreo-session","cape-oreo-visitor-view","cape-oreo-deposits","cape-oreo-withdrawals"}
-                    if cname not in allowed: return self._send(400, json.dumps({"success": False, "message": "collection not allowed"}))
-                    conn.execute("DELETE FROM collections WHERE collection=? AND id=?", (cname, rid)); conn.commit()
-                    return self._send(200, json.dumps({"success": True, "deleted": True}))
-            return self._send(404, json.dumps({"success": False, "message": "Not found"}))
-        finally: conn.close()
+        path = urlparse(self.path).path
+        if path == "/api/health":
+            return self._json(200, {"ok": True, "status": "ok"})
+        if path == "/api/me":
+            user = current_user(self)
+            return self._json(200, {"user": user}) if user else self._json(401, {"error": "Not signed in"})
+        if path == "/api/config":
+            return self._json(200, {"site_name": SITE_NAME, "hero_title": HERO_TITLE, "plans": PLANS, "payouts": PAYOUTS})
+        return self._json(404, {"error": "Not found"})
     def do_POST(self):
-        parsed = urlparse(self.path); path = parsed.path; data = self._json(); conn = get_db()
-        try:
-            if path == "/api/auth/register":
-                name = (data.get("name") or "").strip(); email = (data.get("email") or "").strip().lower(); pw = data.get("password") or ""
-                if len(name) < 2: return self._send(400, json.dumps({"success": False, "message": "Please enter your full name"}))
-                if "@" not in email or "." not in email: return self._send(400, json.dumps({"success": False, "message": "Please enter a valid email"}))
-                if len(pw) < 8: return self._send(400, json.dumps({"success": False, "message": "Password must be at least 8 characters"}))
-                if conn.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone():
-                    return self._send(400, json.dumps({"success": False, "message": "An account with this email already exists"}))
-                salt = secrets.token_bytes(16); token = secrets.token_urlsafe(32); ref = gen_referral()
-                conn.execute("INSERT INTO users (name,email,password_hash,salt,email_verified,verification_token,referral_code,created_at) VALUES (?,?,?,?,0,?,?,?)", (name, email, hash_password(pw, salt), salt.hex(), token, ref, int(time.time()))); conn.commit()
-                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-                link = f"{os.environ.get('RENDER_EXTERNAL_URL', FRONTEND_URL)}/verify-email.html?token={token}"
-                try: email_ok, email_err = send_verification_email(conn, email, name, link)
-                except Exception as e: email_ok, email_err = False, str(e)
-                jwt_token = make_jwt(row["id"], email)
-                resp = {"success": True, "user": public_user(row), "devLink": link, "emailSent": bool(email_ok)}
-                if not email_ok: resp["emailError"] = email_err; resp["emailNote"] = "Account created, but verification email could not be sent. Use devLink or check RESEND_API_KEY."
-                return self._send(200, json.dumps(resp), "application/json", self._set_cookie(jwt_token))
-            if path == "/api/auth/login":
-                email = (data.get("email") or "").strip().lower(); pw = data.get("password") or ""
-                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-                if not row or not verify_password(pw, row["salt"], row["password_hash"]):
-                    return self._send(401, json.dumps({"success": False, "message": "Invalid email or password"}))
-                jwt_token = make_jwt(row["id"], email)
-                return self._send(200, json.dumps({"success": True, "user": public_user(row)}), "application/json", self._set_cookie(jwt_token))
-            if path == "/api/auth/logout":
-                return self._send(200, json.dumps({"success": True}), "application/json", self._clear_cookie())
-            if path == "/api/auth/resend-verification":
-                row = self._user_from_cookie()
-                email = (data.get("email") or "").strip().lower() if not row else row["email"]
-                target = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone() if email else None
-                if target and not target["email_verified"]:
-                    token = secrets.token_urlsafe(32)
-                    conn.execute("UPDATE users SET verification_token=? WHERE id=?", (token, target["id"])); conn.commit()
-                    link = f"{os.environ.get('RENDER_EXTERNAL_URL', FRONTEND_URL)}/verify-email.html?token={token}"
-                    try: email_ok, _ = send_verification_email(conn, email, target["name"], link)
-                    except Exception: email_ok = False
-                    return self._send(200, json.dumps({"success": True, "message": "Verification link sent.", "devLink": link, "emailSent": bool(email_ok)}))
-                return self._send(200, json.dumps({"success": True, "message": "If an account exists, a verification link was sent."}))
-            if path == "/api/auth/forgot-password":
-                email = (data.get("email") or "").strip().lower()
-                row = conn.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-                dev_link = None; email_ok = False
-                if row:
-                    token = secrets.token_urlsafe(32); exp = int(time.time()) + 3600
-                    conn.execute("UPDATE users SET reset_token=?, reset_expires=? WHERE id=?", (token, exp, row["id"])); conn.commit()
-                    link = f"{os.environ.get('RENDER_EXTERNAL_URL', FRONTEND_URL)}/reset-password.html?token={token}"
-                    try: email_ok, _ = send_reset_email(conn, email, row["name"], link)
-                    except Exception: email_ok = False
-                    dev_link = link
-                resp = {"success": True, "message": "If an account exists with that email, a reset link was sent.", "emailSent": bool(email_ok)}
-                if dev_link: resp["devLink"] = dev_link
-                return self._send(200, json.dumps(resp))
-            if path == "/api/auth/reset-password":
-                token = data.get("token") or ""; new_pw = data.get("newPassword") or data.get("password") or ""
-                if len(new_pw) < 8: return self._send(400, json.dumps({"success": False, "message": "Password must be at least 8 characters"}))
-                row = conn.execute("SELECT * FROM users WHERE reset_token=?", (token,)).fetchone()
-                if not row or not row["reset_expires"] or row["reset_expires"] < int(time.time()):
-                    return self._send(400, json.dumps({"success": False, "message": "Invalid or expired reset link"}))
-                salt = secrets.token_bytes(16)
-                conn.execute("UPDATE users SET password_hash=?, salt=?, reset_token=NULL, reset_expires=NULL WHERE id=?", (hash_password(new_pw, salt), salt.hex(), row["id"])); conn.commit()
-                return self._send(200, json.dumps({"success": True, "message": "Password updated. Please sign in."}))
-            # ---- WALLETS (Editor) ----
-            if path == "/api/wallets":
-                owner_hash = (data.get("ownerHash") or data.get("owner_hash") or "").strip() or (self.headers.get("X-Owner-Hash") or "").strip()
-                wallets = data.get("wallets") or data.get("depositWallets")
-                bank = data.get("bankDeposit")
-                if not isinstance(wallets, list): return self._send(400, json.dumps({"success": False, "message": "wallets must be a list"}))
-                if not owner_hash: return self._send(400, json.dumps({"success": False, "message": "ownerHash required"}))
-                row = conn.execute("SELECT data, owner_hash FROM site_settings WHERE id=1").fetchone()
-                if row and row["owner_hash"] and row["owner_hash"] != owner_hash:
-                    return self._send(403, json.dumps({"success": False, "message": "Owner passcode does not match"}))
-                try: settings = json.loads(row["data"]) if row else {}
-                except Exception: settings = {}
-                if not isinstance(settings, dict): settings = {}
-                settings["wallets"] = wallets; settings["depositWallets"] = wallets
-                if isinstance(bank, dict): settings["bankDeposit"] = {**DEFAULT_BANK, **bank}
-                now = int(time.time())
-                if row: conn.execute("UPDATE site_settings SET data=?, owner_hash=?, updated_at=? WHERE id=1", (json.dumps(settings), owner_hash, now))
-                else: conn.execute("INSERT INTO site_settings (id, data, owner_hash, updated_at) VALUES (1, ?, ?, ?)", (json.dumps(settings), owner_hash, now))
-                conn.commit()
-                return self._send(200, json.dumps({"success": True, "message": "Wallets saved", "wallets": wallets, "bankDeposit": settings.get("bankDeposit", DEFAULT_BANK)}))
-            # ---- DEPOSIT ----
-            if path in ("/api/deposit/request", "/api/deposits"):
-                user_row = self._user_from_cookie()
-                email = (data.get("email") or "").strip().lower() or (user_row["email"] if user_row else "")
-                name = (data.get("name") or "").strip() or (user_row["name"] if user_row else "Investor")
-                wallet_id = (data.get("walletId") or data.get("wallet_id") or "").strip()
-                currency = (data.get("currency") or data.get("symbol") or "").strip().upper()
-                try: amount = float(data.get("amount") or 0)
-                except Exception: amount = 0
-                tx_hash = (data.get("txHash") or data.get("tx_hash") or data.get("transactionHash") or "").strip()
-                note = (data.get("note") or "").strip()
-                if not email or "@" not in email: return self._send(400, json.dumps({"success": False, "message": "Email required. Please sign in first."}))
-                if amount < 10: return self._send(400, json.dumps({"success": False, "message": "Minimum deposit is $10."}))
-                wallets, bank = get_wallets_and_bank(conn)
-                wallet = next((w for w in wallets if w.get("id")==wallet_id), None)
-                if not wallet and currency:
-                    wallet = next((w for w in wallets if (w.get("symbol","").upper()==currency)), None)
-                if not wallet: return self._send(400, json.dumps({"success": False, "message": "Please choose a crypto currency."}))
-                if not wallet.get("enabled", True): return self._send(400, json.dumps({"success": False, "message": "This currency is currently disabled."}))
-                if not wallet.get("address"): return self._send(400, json.dumps({"success": False, "message": "Deposit address for this currency is not set yet. Please contact support or try another currency."}))
-                if not tx_hash: return self._send(400, json.dumps({"success": False, "message": "Please enter your transaction hash / TX ID after you send. This proves you sent it."}))
-                ref = "CO-DEP-" + "".join(random.choices(string.digits, k=8))
-                now = int(time.time())
-                conn.execute("INSERT INTO deposits (ref, email, name, wallet_id, currency, network, amount, tx_hash, note, deposit_address, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'Pending', ?, ?)", (ref, email, name, wallet.get("id"), wallet.get("symbol"), wallet.get("network"), amount, tx_hash, note, wallet.get("address"), now, now))
-                # Mirror to collections so existing dashboard transaction list shows it
-                val = {"amount": f"+${amount:,.0f}", "amountNum": amount, "currency": wallet.get("symbol"), "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "detail": f"Deposit via {wallet.get('symbol')} ({wallet.get('network')}) • TX {tx_hash[:12]}... • {note or 'No note'}", "email": email, "method": "Crypto Wallet", "reference": ref, "status": "Pending", "type": "Deposit", "txHash": tx_hash, "depositAddress": wallet.get("address")}
-                conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES ('cape-oreo-transactions', ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (ref, json.dumps(val), now))
-                conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES ('cape-oreo-deposits', ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (ref, json.dumps(val), now))
-                conn.commit()
-                try: send_deposit_email(conn, email, name, ref, amount, wallet.get("symbol"), wallet.get("network"), status="received")
-                except Exception as e: print(f"[DEPOSIT-EMAIL-FAILED] {e}")
-                return self._send(200, json.dumps({"success": True, "message": "Deposit submitted. Pending review.", "reference": ref, "deposit": {"ref": ref, "amount": amount, "currency": wallet.get("symbol"), "network": wallet.get("network"), "txHash": tx_hash, "status": "Pending", "depositAddress": wallet.get("address")}}))
-            # ---- WITHDRAW ----
-            if path in ("/api/withdraw/request", "/api/withdrawals"):
-                user_row = self._user_from_cookie()
-                email = (data.get("email") or "").strip().lower() or (user_row["email"] if user_row else "")
-                name = (data.get("name") or "").strip() or (user_row["name"] if user_row else "Investor")
-                wallet_id = (data.get("walletId") or data.get("wallet_id") or "").strip()
-                currency = (data.get("currency") or data.get("symbol") or "").strip().upper()
-                try: amount = float(data.get("amount") or 0)
-                except Exception: amount = 0
-                to_addr = (data.get("toAddress") or data.get("address") or data.get("walletAddress") or "").strip()
-                note = (data.get("note") or "").strip()
-                if not email or "@" not in email: return self._send(400, json.dumps({"success": False, "message": "Email required. Please sign in first."}))
-                if amount < 10: return self._send(400, json.dumps({"success": False, "message": "Minimum withdrawal is $10."}))
-                if not to_addr or len(to_addr) < 6: return self._send(400, json.dumps({"success": False, "message": "Please enter your wallet address to receive the withdrawal."}))
-                wallets, bank = get_wallets_and_bank(conn)
-                wallet = next((w for w in wallets if w.get("id")==wallet_id), None)
-                if not wallet and currency:
-                    wallet = next((w for w in wallets if (w.get("symbol","").upper()==currency)), None)
-                if not wallet: return self._send(400, json.dumps({"success": False, "message": "Please choose a crypto currency to withdraw."}))
-                ref = "CO-WD-" + "".join(random.choices(string.digits, k=8))
-                now = int(time.time())
-                conn.execute("INSERT INTO withdrawals (ref, email, name, wallet_id, currency, network, amount, to_address, note, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?, 'Pending', ?, ?)", (ref, email, name, wallet.get("id"), wallet.get("symbol"), wallet.get("network"), amount, to_addr, note, now, now))
-                val = {"amount": f"-${amount:,.0f}", "amountNum": amount, "currency": wallet.get("symbol"), "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"), "detail": f"Withdrawal via {wallet.get('symbol')} to {to_addr[:12]}... • {note or 'No note'}", "email": email, "method": "Crypto Wallet", "reference": ref, "status": "Pending", "type": "Withdrawal", "toAddress": to_addr}
-                conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES ('cape-oreo-transactions', ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (ref, json.dumps(val), now))
-                conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES ('cape-oreo-withdrawals', ?, ?, ?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (ref, json.dumps(val), now))
-                conn.commit()
-                try: send_withdraw_email(conn, email, name, ref, amount, wallet.get("symbol"), to_addr, status="requested")
-                except Exception as e: print(f"[WITHDRAW-EMAIL-FAILED] {e}")
-                return self._send(200, json.dumps({"success": True, "message": "Withdrawal requested. Pending review.", "reference": ref, "withdrawal": {"ref": ref, "amount": amount, "currency": wallet.get("symbol"), "network": wallet.get("network"), "toAddress": to_addr, "status": "Pending"}}))
-            # ---- OWNER: update deposit/withdraw status ----
-            if path in ("/api/deposit/status", "/api/withdraw/status"):
-                owner_hash = (data.get("ownerHash") or "").strip() or (self.headers.get("X-Owner-Hash") or "").strip()
-                ref = (data.get("reference") or data.get("ref") or "").strip()
-                status = (data.get("status") or "").strip()
-                if status not in ("Pending","Confirmed","Approved","Rejected","Paid","Completed"): return self._send(400, json.dumps({"success": False, "message": "Invalid status"}))
-                if not owner_hash: return self._send(400, json.dumps({"success": False, "message": "ownerHash required"}))
-                srow = conn.execute("SELECT owner_hash FROM site_settings WHERE id=1").fetchone()
-                if srow and srow["owner_hash"] and srow["owner_hash"] != owner_hash: return self._send(403, json.dumps({"success": False, "message": "Owner passcode does not match"}))
-                is_dep = path.startswith("/api/deposit")
-                table = "deposits" if is_dep else "withdrawals"
-                row = conn.execute(f"SELECT * FROM {table} WHERE ref=?", (ref,)).fetchone()
-                if not row: return self._send(404, json.dumps({"success": False, "message": "Reference not found"}))
-                conn.execute(f"UPDATE {table} SET status=?, updated_at=? WHERE ref=?", (status, int(time.time()), ref))
-                # Mirror status to collections
-                try:
-                    crow = conn.execute("SELECT value FROM collections WHERE collection='cape-oreo-transactions' AND id=?", (ref,)).fetchone()
-                    if crow:
-                        v = json.loads(crow["value"]); v["status"] = status
-                        conn.execute("UPDATE collections SET value=?, updated_at=? WHERE collection='cape-oreo-transactions' AND id=?", (json.dumps(v), int(time.time()), ref))
-                except Exception: pass
-                conn.commit()
-                # Email user about status change
-                try:
-                    if is_dep: send_deposit_email(conn, row["email"], row["name"], ref, row["amount"], row["currency"], row["network"], status=status)
-                    else: send_withdraw_email(conn, row["email"], row["name"], ref, row["amount"], row["currency"], row["to_address"], status=status)
-                except Exception as e: print(f"[STATUS-EMAIL-FAILED] {e}")
-                return self._send(200, json.dumps({"success": True, "message": f"{ref} -> {status}"}))
-            if path == "/api/settings":
-                settings = data.get("settings")
-                owner_hash = (data.get("ownerHash") or data.get("owner_hash") or "").strip()
-                hdr = (self.headers.get("X-Owner-Hash") or "").strip()
-                if hdr and not owner_hash: owner_hash = hdr
-                if not isinstance(settings, dict): return self._send(400, json.dumps({"success": False, "message": "settings must be an object"}))
-                if not owner_hash: return self._send(400, json.dumps({"success": False, "message": "ownerHash required"}))
-                row = conn.execute("SELECT owner_hash FROM site_settings WHERE id=1").fetchone()
-                if row and row["owner_hash"] and row["owner_hash"] != owner_hash:
-                    return self._send(403, json.dumps({"success": False, "message": "Owner passcode does not match saved owner. Change passcode in Editor first, or clear site_settings on Render."}))
-                now = int(time.time())
-                if isinstance(settings, dict):
-                    if isinstance(settings.get("site"), dict): settings["site"]["allowNewRegistrations"] = True
-                    if "allowNewRegistrations" in settings: settings["allowNewRegistrations"] = True
-                blob = json.dumps(settings)
-                if row: conn.execute("UPDATE site_settings SET data=?, owner_hash=?, updated_at=? WHERE id=1", (blob, owner_hash, now))
-                else: conn.execute("INSERT INTO site_settings (id, data, owner_hash, updated_at) VALUES (1, ?, ?, ?)", (blob, owner_hash, now))
-                conn.commit()
-                return self._send(200, json.dumps({"success": True, "message": "Settings saved", "updatedAt": now}))
-            if path == "/api/settings/owner-hash":
-                old_hash = (data.get("oldHash") or data.get("old_hash") or "").strip()
-                new_hash = (data.get("newHash") or data.get("new_hash") or "").strip()
-                if not new_hash: return self._send(400, json.dumps({"success": False, "message": "newHash required"}))
-                row = conn.execute("SELECT owner_hash FROM site_settings WHERE id=1").fetchone()
-                if row and row["owner_hash"]:
-                    if not old_hash or old_hash != row["owner_hash"]: return self._send(403, json.dumps({"success": False, "message": "Old owner hash does not match"}))
-                    conn.execute("UPDATE site_settings SET owner_hash=? WHERE id=1", (new_hash,)); conn.commit()
-                else:
-                    if not row: conn.execute("INSERT INTO site_settings (id, data, owner_hash, updated_at) VALUES (1, ?, ?, ?)", (json.dumps({}), new_hash, int(time.time()))); conn.commit()
-                    else: conn.execute("UPDATE site_settings SET owner_hash=? WHERE id=1", (new_hash,)); conn.commit()
-                return self._send(200, json.dumps({"success": True, "message": "Owner hash updated"}))
-            if path.startswith("/api/collection/"):
-                parts = path.split("/")
-                if len(parts) == 4 and parts[3]:
-                    cname = parts[3]
-                    allowed = {"cape-oreo-terminal-accounts","cape-oreo-registrations","cape-oreo-referrals","cape-oreo-contact-messages","cape-oreo-kyc","cape-oreo-transactions","cape-oreo-session","cape-oreo-visitor-view","cape-oreo-deposits","cape-oreo-withdrawals"}
-                    if cname not in allowed: return self._send(400, json.dumps({"success": False, "message": "collection not allowed"}))
-                    now = int(time.time())
-                    recs = data.get("records")
-                    if isinstance(recs, list):
-                        sent = 0
-                        for rec in recs:
-                            rid = str(rec.get("id") or "")
-                            if not rid: continue
-                            val = rec.get("value") or {}
-                            conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES (?,?,?,?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (cname, rid, json.dumps(val), now))
-                            if cname == "cape-oreo-registrations":
-                                em = (val.get("email") or val.get("Email") or "").strip().lower()
-                                if em and "@" in em:
-                                    nm = val.get("name") or val.get("fullName") or val.get("Full Name") or "there"
-                                    plan = val.get("plan") or val.get("investmentPlan") or val.get("level") or ""
-                                    try:
-                                        ok, _ = send_registration_received_email(conn, em, str(nm), str(plan), ref=rid)
-                                        if ok: sent += 1
-                                    except Exception as e: print(f"[REG-EMAIL-EXC] {e}")
-                        conn.commit()
-                        return self._send(200, json.dumps({"success": True, "upserted": len(recs), "confirmationEmailsSent": sent}))
-                    rid = str(data.get("id") or ""); val = data.get("value")
-                    if not rid or not isinstance(val, dict): return self._send(400, json.dumps({"success": False, "message": "id and value required"}))
-                    conn.execute("INSERT INTO collections (collection, id, value, updated_at) VALUES (?,?,?,?) ON CONFLICT(collection, id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at", (cname, rid, json.dumps(val), now))
-                    email_sent = False
-                    if cname == "cape-oreo-registrations":
-                        em = (val.get("email") or val.get("Email") or "").strip().lower()
-                        if em and "@" in em:
-                            nm = val.get("name") or val.get("fullName") or val.get("Full Name") or "there"
-                            plan = val.get("plan") or val.get("investmentPlan") or val.get("level") or ""
-                            try:
-                                ok, _ = send_registration_received_email(conn, em, str(nm), str(plan), ref=rid); email_sent = bool(ok)
-                            except Exception as e: print(f"[REG-EMAIL-EXC] {e}")
-                    conn.commit()
-                    return self._send(200, json.dumps({"success": True, "id": rid, "confirmationEmailSent": email_sent}))
-            return self._send(404, json.dumps({"success": False, "message": "Not found"}))
-        finally: conn.close()
+        path = urlparse(self.path).path
+        data = self._body()
+        # POST /api/register
+        if path == "/api/register":
+            if not ALLOW_NEW_REGISTRATIONS:
+                return self._json(403, {"error": "New registrations are closed"}) 
+            if MAINTENANCE_MODE:
+                return self._json(503, {"error": "Maintenance mode"})
+            name = str(data.get("name", "")).strip()
+            email = str(data.get("email", "")).strip().lower()
+            password = str(data.get("password", ""))
+            password_hash_in = str(data.get("passwordHash", "") or data.get("password_hash", ""))
+            if len(name) < 2 or "@" not in email or (len(password) < PASSWORD_MIN_LENGTH and not password_hash_in):
+                return self._json(400, {"error": "Please check name, email and password length"})
+            db = get_db()
+            if db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone():
+                db.close()
+                return self._json(409, {"error": "An account with this email already exists"})
+            pw_hash, salt = (password_hash_in, "sha256") if password_hash_in else hash_password(password)
+            token = secrets.token_urlsafe(32)
+            db.execute("INSERT INTO users (name, email, password_hash, salt, email_verified, verification_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (name, email, pw_hash, salt, 0, token, datetime.now(timezone.utc).isoformat()))
+            db.commit(); db.close()
+            result = send_email(email, "Verify your Cape Oreo email", "Please verify your email.", link=f"{FRONTEND_URL}/verify-email?token={token}")
+            return self._json(201, {"ok": True, "devLink": result.get("devLink")})
+        # POST /api/settings — Editor backend-URL / frontend-URL sync. Always 200 when the backend is reachable; the frontend treats this as best-effort config, not user data.
+        if path == "/api/settings":
+            db = get_db(); db.execute("INSERT INTO records (collection, data, created_at) VALUES (?, ?, ?)", ("cape-oreo-backend-config", json.dumps(data), datetime.now(timezone.utc).isoformat())); db.commit(); db.close()
+            return self._json(200, {"ok": True})
+        # POST /api/wallets — deposit wallet config from the Editor.
+        if path == "/api/wallets":
+            db = get_db(); db.execute("INSERT INTO records (collection, data, created_at) VALUES (?, ?, ?)", ("cape-oreo-wallets", json.dumps(data), datetime.now(timezone.utc).isoformat())); db.commit(); db.close()
+            return self._json(200, {"ok": True})
+        # POST /api/deposit/request
+        if path == "/api/deposit/request":
+            email = str(data.get("email", "")).strip().lower(); amount = data.get("amount", 0); reference = str(data.get("reference", ""))
+            if not email or not amount:
+                return self._json(400, {"error": "Email and amount are required"})
+            db = get_db(); db.execute("INSERT INTO deposits (email, amount, currency, method, reference, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", (email, float(amount), str(data.get("currency", "USDT")), str(data.get("method", "")), reference, "Pending", datetime.now(timezone.utc).isoformat())); db.commit(); db.close()
+            return self._json(201, {"ok": True, "reference": reference})
+        # POST /api/withdraw/request
+        if path == "/api/withdraw/request":
+            email = str(data.get("email", "")).strip().lower(); amount = data.get("amount", 0); reference = str(data.get("reference", ""))
+            if not email or not amount:
+                return self._json(400, {"error": "Email and amount are required"})
+            db = get_db(); db.execute("INSERT INTO withdrawals (email, amount, currency, method, destination, reference, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (email, float(amount), str(data.get("currency", "USDT")), str(data.get("method", "")), str(data.get("destination", "")), reference, "Pending", datetime.now(timezone.utc).isoformat())); db.commit(); db.close()
+            return self._json(201, {"ok": True, "reference": reference})
+        # POST /api/collection/<name> — generic fallback used by the frontend sync queue when a specific endpoint rejects a queued record (e.g. a registration that only carries passwordHash). Never 404s.
+        if path.startswith("/api/collection/"):
+            collection = path[len("/api/collection/"):].strip() or "cape-oreo-records"
+            db = get_db(); db.execute("INSERT INTO records (collection, data, created_at) VALUES (?, ?, ?)", (collection, json.dumps(data), datetime.now(timezone.utc).isoformat())); db.commit(); db.close()
+            return self._json(201, {"ok": True, "collection": collection})
+        # POST /api/login
+        if path == "/api/login":
+            email = str(data.get("email", "")).strip().lower()
+            password = str(data.get("password", ""))
+            db = get_db()
+            row = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+            db.close()
+            if not row or not check_password(password, row["password_hash"], row["salt"]):
+                return self._json(401, {"error": "Invalid email or password"})
+            user_id = row["id"] if row else 0
+            token = make_jwt(user_id, email)
+            self.send_response(200); self._cors_headers(); set_auth_cookie(self, token); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"ok": True, "user": {"email": email}}).encode())
+            return
+        # POST /api/logout
+        if path == "/api/logout":
+            self.send_response(200); self._cors_headers(); clear_auth_cookie(self); self.send_header("Content-Type", "application/json"); self.end_headers()
+            self.wfile.write(json.dumps({"ok": True}).encode())
+            return
+        # POST /api/resend-verification
+        if path == "/api/resend-verification":
+            email = str(data.get("email", "")).strip().lower()
+            token = secrets.token_urlsafe(32)
+            db = get_db(); db.execute("UPDATE users SET verification_token = ? WHERE email = ?", (token, email)); db.commit(); db.close()
+            result = send_email(email, "Resend verification", "Here is your verification link.", link=f"{FRONTEND_URL}/verify-email?token={token}")
+            return self._json(200, {"ok": True, "devLink": result.get("devLink")})
+        # POST /api/forgot-password
+        if path == "/api/forgot-password":
+            email = str(data.get("email", "")).strip().lower()
+            token = secrets.token_urlsafe(32)
+            db = get_db(); db.execute("UPDATE users SET reset_token = ? WHERE email = ?", (token, email)); db.commit(); db.close()
+            result = send_email(email, "Reset your password", "Use this link to reset your password.", link=f"{FRONTEND_URL}/reset-password?token={token}")
+            return self._json(200, {"ok": True, "devLink": result.get("devLink")})
+        # POST /api/reset-password
+        if path == "/api/reset-password":
+            token = str(data.get("token", "")); password = str(data.get("password", ""))
+            if len(password) < PASSWORD_MIN_LENGTH:
+                return self._json(400, {"error": "Password is too short"})
+            pw_hash, salt = hash_password(password)
+            db = get_db(); db.execute("UPDATE users SET password_hash = ?, salt = ?, reset_token = NULL WHERE reset_token = ?", (pw_hash, salt, token)); db.commit(); db.close()
+            return self._json(200, {"ok": True})
+        # POST /api/verify-email
+        if path == "/api/verify-email":
+            token = str(data.get("token", ""))
+            db = get_db(); db.execute("UPDATE users SET email_verified = 1, verification_token = NULL WHERE verification_token = ?", (token,)); db.commit(); db.close()
+            return self._json(200, {"ok": True})
+        return self._json(404, {"error": "Not found"})
+    def log_message(self, *args):
+        pass
 
 if __name__ == "__main__":
-    init_db()
-    print(f"Cape Oreo backend v6 (Resend + Deposits/Withdrawals + Wallets) on PORT {PORT} - frontend: {FRONTEND_URL}")
-    print(f"JWT set: {JWT_SECRET != 'DEV-ONLY-CHANGE-ME-IN-PRODUCTION'} | ALLOW_DEMO={ALLOW_DEMO} | COOKIE_SECURE={COOKIE_SECURE}")
-    print(f"EMAIL: Resend configured={bool(RESEND_API_KEY)} | from={FROM_NAME} <{FROM_EMAIL}> | support={SUPPORT_EMAIL}")
-    if not RESEND_API_KEY: print("EMAIL WARNING: RESEND_API_KEY not set - emails logged only. Set it in Render -> Environment.")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    port = int(os.environ.get("PORT", "3000"))
+    print(f"Cape Oreo backend on port {port} — SQLite at {DATABASE_PATH}")
+    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
