@@ -1,11 +1,11 @@
 
-import os, json, hashlib, secrets, datetime
+import os, hashlib, secrets, datetime
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
 app = Flask(__name__)
+app.url_map.strict_slashes = False
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://1investor.capeoreoinvestments.workers.dev").rstrip("/")
-JWT_SECRET = os.environ.get("JWT_SECRET", "change-me")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "onboarding@resend.dev")
 FROM_NAME = os.environ.get("FROM_NAME", "Cape Oreo Investing")
@@ -35,19 +35,28 @@ STORE = {
 def now_iso():
     return datetime.datetime.utcnow().isoformat() + "Z"
 
-@app.route("/")
+# Return JSON for 405 / 404 instead of Flask HTML page - this was the bug
+@app.errorhandler(405)
+def handle_405(e):
+    return jsonify({"success": False, "error": "Method Not Allowed - v7.1 accepts GET, POST, OPTIONS for this URL. Use POST.", "path": request.path, "method": request.method}), 405
+@app.errorhandler(404)
+def handle_404(e):
+    return jsonify({"success": False, "error": "Not found: " + request.path}), 404
+
+@app.route("/", methods=["GET","POST","OPTIONS"])
 def home():
-    return jsonify({"service":"Cape Oreo backend v7","status":"ok","frontend":FRONTEND_URL}), 200
+    return jsonify({"service":"Cape Oreo backend v7.1","status":"ok","frontend":FRONTEND_URL}), 200
 
-@app.route("/api/health")
+@app.route("/api/health", methods=["GET","POST","OPTIONS"])
 def health():
-    return jsonify({"status":"ok","version":"v7","frontend":FRONTEND_URL,"emailConfigured": bool(RESEND_API_KEY and RESEND_API_KEY.startswith("re_"))}), 200
+    return jsonify({"status":"ok","version":"v7.1","frontend":FRONTEND_URL,"emailConfigured": bool(RESEND_API_KEY and RESEND_API_KEY.startswith("re_"))}), 200
 
-@app.route("/api/email-status")
+@app.route("/api/email-status", methods=["GET","POST","OPTIONS"])
 def email_status():
     return jsonify({"emailConfigured": bool(RESEND_API_KEY and RESEND_API_KEY.startswith("re_")), "fromEmail": FROM_EMAIL, "supportEmail": SUPPORT_EMAIL}), 200
 
 @app.route("/api/settings", methods=["GET","POST","OPTIONS"])
+@app.route("/api/settings/", methods=["GET","POST","OPTIONS"])
 def settings():
     if request.method == "GET":
         return ok({"settings": STORE["settings"]})
@@ -64,9 +73,10 @@ def settings():
             incoming = body
     if isinstance(incoming, dict):
         STORE["settings"].update(incoming)
-    return ok({"settings": STORE["settings"], "message":"Settings saved (v7 accepts all shapes)", "receivedKeys": list(incoming.keys()) if isinstance(incoming, dict) else []})
+    return ok({"settings": STORE["settings"], "message":"Settings saved (v7.1)", "receivedKeys": list(incoming.keys()) if isinstance(incoming, dict) else []})
 
 @app.route("/api/wallets", methods=["GET","POST","OPTIONS"])
+@app.route("/api/wallets/", methods=["GET","POST","OPTIONS"])
 def wallets():
     if request.method == "GET":
         return ok({"wallets": STORE["wallets"]})
@@ -83,10 +93,15 @@ def wallets():
         lst = body["settings"]["wallets"]
     if lst is not None:
         STORE["wallets"] = lst
-    return ok({"wallets": STORE["wallets"], "message":"Wallets saved (v7)"})
+    return ok({"wallets": STORE["wallets"], "message":"Wallets saved (v7.1)"})
 
-@app.route("/api/register", methods=["POST","OPTIONS"])
+@app.route("/api/register", methods=["GET","POST","OPTIONS"])
+@app.route("/api/register/", methods=["GET","POST","OPTIONS"])
 def register():
+    if request.method == "GET":
+        return jsonify({"success": False, "error": "Use POST for /api/register", "hint": "POST {name,email,password,referralCode,plan}"}), 405
+    if request.method == "OPTIONS":
+        return jsonify({"success": True}), 200
     try:
         body = request.get_json(force=True, silent=True) or {}
     except Exception:
@@ -105,8 +120,13 @@ def register():
     STORE["accounts"].append(dict(rec))
     return ok({"message":"Registration saved","email":email,"referralCode":code,"registration":rec}), 200
 
-@app.route("/api/login", methods=["POST","OPTIONS"])
+@app.route("/api/login", methods=["GET","POST","OPTIONS"])
+@app.route("/api/login/", methods=["GET","POST","OPTIONS"])
 def login():
+    if request.method == "GET":
+        return jsonify({"success": False, "error": "Use POST for /api/login"}), 405
+    if request.method == "OPTIONS":
+        return jsonify({"success": True}), 200
     try:
         body = request.get_json(force=True, silent=True) or {}
     except Exception:
@@ -120,49 +140,55 @@ def login():
             return ok({"message":"Login ok","user":r,"token": secrets.token_hex(16)}), 200
     return err("Account not found, please register", 404)
 
-@app.route("/api/verify", methods=["GET","POST"])
+@app.route("/api/verify", methods=["GET","POST","OPTIONS"])
 def verify():
     return ok({"message":"Verified"}), 200
-@app.route("/api/forgot", methods=["POST"])
+@app.route("/api/forgot", methods=["GET","POST","OPTIONS"])
 def forgot():
     return ok({"message":"Reset link sent if account exists"}), 200
-@app.route("/api/reset", methods=["POST"])
+@app.route("/api/reset", methods=["GET","POST","OPTIONS"])
 def reset():
     return ok({"message":"Password reset ok"}), 200
 
-@app.route("/api/deposit/request", methods=["POST"])
+@app.route("/api/deposit/request", methods=["GET","POST","OPTIONS"])
+@app.route("/api/deposit/request/", methods=["GET","POST","OPTIONS"])
 def dep_req():
+    if request.method == "GET":
+        return ok({"deposits": STORE["deposits"]}), 200
     b = request.get_json(force=True, silent=True) or {}
     ref = "CO-DEP-" + secrets.token_hex(4).upper()
     rec = {"reference":ref,"type":"Deposit","status":"Pending","createdAt":now_iso(), **b}
     STORE["deposits"].append(rec); STORE["transactions"].append(rec)
     return ok({"reference":ref,"deposit":rec}), 200
 
-@app.route("/api/withdraw/request", methods=["POST"])
+@app.route("/api/withdraw/request", methods=["GET","POST","OPTIONS"])
+@app.route("/api/withdraw/request/", methods=["GET","POST","OPTIONS"])
 def wd_req():
+    if request.method == "GET":
+        return ok({"withdrawals": STORE["withdrawals"]}), 200
     b = request.get_json(force=True, silent=True) or {}
     ref = "CO-WD-" + secrets.token_hex(4).upper()
     rec = {"reference":ref,"type":"Withdrawal","status":"Pending","createdAt":now_iso(), **b}
     STORE["withdrawals"].append(rec); STORE["transactions"].append(rec)
     return ok({"reference":ref,"withdrawal":rec}), 200
 
-@app.route("/api/deposits")
+@app.route("/api/deposits", methods=["GET","POST","OPTIONS"])
 def deps():
     email = request.args.get("email","").lower()
     lst = [d for d in STORE["deposits"] if not email or (d.get("email","").lower()==email)]
     return ok({"deposits":lst}), 200
-@app.route("/api/withdrawals")
+@app.route("/api/withdrawals", methods=["GET","POST","OPTIONS"])
 def wds():
     email = request.args.get("email","").lower()
     lst = [d for d in STORE["withdrawals"] if not email or (d.get("email","").lower()==email)]
     return ok({"withdrawals":lst}), 200
 
-@app.route("/api/collection/<name>")
+@app.route("/api/collection/<name>", methods=["GET","POST","OPTIONS"])
 def coll(name):
     mapping = {"cape-oreo-registrations": STORE["registrations"], "cape-oreo-terminal-accounts": STORE["accounts"], "cape-oreo-deposits": STORE["deposits"], "cape-oreo-withdrawals": STORE["withdrawals"], "cape-oreo-transactions": STORE["transactions"], "cape-oreo-editor-settings": [STORE["settings"]]}
     return jsonify({"success":True,"collection":name,"count": len(mapping.get(name,[])), "records": mapping.get(name,[])}), 200
 
-@app.route("/api/deposit/status", methods=["POST"])
+@app.route("/api/deposit/status", methods=["GET","POST","OPTIONS"])
 def dep_status():
     b = request.get_json(force=True, silent=True) or {}
     for d in STORE["deposits"]:
@@ -170,7 +196,7 @@ def dep_status():
             d["status"]=b.get("status","Confirmed")
             return ok({"deposit":d}), 200
     return err("Not found",404)
-@app.route("/api/withdraw/status", methods=["POST"])
+@app.route("/api/withdraw/status", methods=["GET","POST","OPTIONS"])
 def wd_status():
     b = request.get_json(force=True, silent=True) or {}
     for d in STORE["withdrawals"]:
