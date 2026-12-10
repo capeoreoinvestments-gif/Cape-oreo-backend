@@ -1,6 +1,6 @@
 """
 Cape Oreo Investing - Canonical backend (Render)
-Stdlib only, no extra dependency. Run:  python backend/app.py   (PORT env, default 10000)
+Stdlib only, no Flask dependency. Run:  python backend/app.py   (PORT env, default 10000)
 Deploy on Render as a Python Web Service, Start Command: python backend/app.py
 
 FIXES vs old file:
@@ -260,6 +260,9 @@ class H(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         body = self._body() if method in ("POST", "PUT") else {}
         try:
+            # Root - friendly status for visiting backend URL directly (API-only, no homepage)
+            if path == "/" and method == "GET":
+                return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})
             # Health
             if path == "/api/health" and method == "GET":
                 db = get_db(); users = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]; pend = db.execute("SELECT COUNT(*) c FROM withdrawals WHERE status='Pending'").fetchone()["c"]; db.close()
@@ -294,11 +297,14 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
                 if not row: return self._json(404, {"error": "User not found"})
                 return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
-            # Settings / wallets - owner only, no bypass
+            # Owner verify - Editor unlock
             if path == "/api/owner/verify" and method == "POST":
-                ok, err = self._require_owner(body)
-                if not ok: return self._json(401 if "incorrect" in str(err.get("error","")) else 503, err)
-                return self._json(200, {"ok": True, "owner": True})
+                _oh = str(body.get("ownerHash","") or "").lower().strip()
+                if not _oh: return self._json(400, {"ok": False, "error": "ownerHash required"})
+                if not OWNER_HASH: return self._json(503, {"ok": False, "error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
+                if _oh != OWNER_HASH.lower(): return self._json(401, {"ok": False, "error": "Incorrect passcode"})
+                return self._json(200, {"ok": True})
+            # Settings / wallets - owner only, no bypass
             if path == "/api/settings" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401 if "incorrect" in str(err.get("error","")) else 503, err)
@@ -426,6 +432,25 @@ class H(BaseHTTPRequestHandler):
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
+        # Mirror to cape-oreo-terminal-accounts so capeCloudLogin (collections) finds it.
+        # Frontend capeCloudLogin compares SHA-256(password), not PBKDF2, so store SHA-256 here.
+        try:
+            import hashlib as _hl
+            _sha = _hl.sha256(pw.encode("utf-8")).hexdigest()
+            _term = {"email": email, "name": name, "plan": plan, "status": status, "referralCode": code, "myReferralCode": code, "passwordHash": _sha, "terms_accepted": True, "age_confirmed": True, "wallets": [], "createdAt": now_iso()}
+            # Avoid duplicates: only insert if no terminal record for this email yet
+            _db2 = get_db(); _rows = _db2.execute("SELECT id, data FROM collections WHERE collection=?", ("cape-oreo-terminal-accounts",)).fetchall(); _db2.close()
+            _exists = False
+            for _r in _rows:
+                try:
+                    _v = json.loads(_r["data"] or "{}")
+                    _ev = (_v.get("value") or _v or {})
+                    if str(_ev.get("email","")).lower() == email: _exists = True; break
+                except Exception: pass
+            if not _exists:
+                self._put_collection("cape-oreo-terminal-accounts", {"value": _term})
+        except Exception as _e:
+            pass
         return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Check email to verify." if em.get("email_sent") else "Account created. Verification email could not be sent - check SMTP settings or contact support."})
 
     def _login(self, body):
