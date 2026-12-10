@@ -1,0 +1,2 @@
+# Stdlib only - no dependencies needed.
+# Python 3.9+ on Render.
