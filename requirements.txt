@@ -1,3 +1,2 @@
-Flask==3.0.3
-flask-cors==4.0.0
-gunicorn==21.2.0
+# Stdlib only - no dependencies needed.
+# Python 3.9+ on Render.
