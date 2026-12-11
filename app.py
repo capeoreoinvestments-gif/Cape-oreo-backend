@@ -81,6 +81,9 @@ def init_db():
     CREATE TABLE IF NOT EXISTS collections (
       id TEXT PRIMARY KEY, collection TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT, updated_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS market_cache (
+      key TEXT PRIMARY KEY, data TEXT NOT NULL, expires_at REAL, updated_at TEXT
+    );
     CREATE TABLE IF NOT EXISTS withdrawals (
       id TEXT PRIMARY KEY, email TEXT NOT NULL, amount REAL NOT NULL, currency TEXT,
       wallet_address TEXT, status TEXT DEFAULT 'Pending', payout_hash TEXT,
@@ -154,13 +157,27 @@ def init_db():
         _pc = db.execute("SELECT COUNT(*) c FROM plans").fetchone()["c"]
         if _pc == 0:
             _seed_plans = [
-                ("plan-starter", "Starter", 500, "Target 5% monthly, illustrative", "30 days"),
-                ("plan-growth", "Growth", 1000, "Target 8% monthly, illustrative", "90 days"),
-                ("plan-premium", "Premium", 5000, "Target 12% monthly, illustrative", "180 days"),
-                ("plan-elite", "Elite", 20000, "Target 18% monthly, illustrative", "365 days"),
+                # Aligned to main-site Plans (frontend) - do not drift: Starter 8%, Growth 14%, Premium 18%, Elite 22%
+                ("plan-starter", "Starter", 500, "Target illustrative return: 8%", "30 days"),
+                ("plan-growth", "Growth", 5000, "Target illustrative return: 14%", "90 days"),
+                ("plan-premium", "Premium", 15000, "Target illustrative return: 18%", "180 days"),
+                ("plan-elite", "Elite", 25000, "Target illustrative return: 22%", "365 days"),
             ]
             for _sid, _nm, _mn, _tr, _du in _seed_plans:
                 db.execute("INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)", (_sid, _nm, _mn, _tr, _du, now_iso()))
+        # Migrate old plan values (5%/8%/12%/18%) to frontend-aligned values (8%/14%/18%/22%) - idempotent
+        try:
+            _plan_fixes = {
+                "Starter": (500, "Target illustrative return: 8%", "30 days"),
+                "Growth": (5000, "Target illustrative return: 14%", "90 days"),
+                "Premium": (15000, "Target illustrative return: 18%", "180 days"),
+                "Elite": (25000, "Target illustrative return: 22%", "365 days"),
+            }
+            for _nm, (_mn, _tr, _du) in _plan_fixes.items():
+                db.execute("UPDATE plans SET min_deposit=?, target_return=?, duration=?, updated_at=? WHERE name=?", (_mn, _tr, _du, now_iso(), _nm))
+            db.commit()
+        except Exception:
+            pass
         _lc = db.execute("SELECT COUNT(*) c FROM legal_versions").fetchone()["c"]
         if _lc == 0:
             _today = now_iso()[:10]
@@ -282,6 +299,95 @@ def tronscan_tx(tx_hash):
     except Exception as e:
         return {"error": str(e)}
 
+
+def _mirror_collection_to_canonical(coll, val, idem_key=""):
+    """Mirror frontend collection writes to canonical tables. Idempotent.
+    Frontend dashboard writes to collections (cape-oreo-deposits etc) while
+    Owner Portal reads canonical tables (deposits, withdrawals, kyc_submissions,
+    contact_tickets). Without this bridge Owner sees 0. This is Fix 1."""
+    try:
+        if not isinstance(val, dict):
+            return
+        if coll == "cape-oreo-deposits":
+            email = str(val.get("email","") or "").lower().strip()
+            try: amt = float(val.get("amount", 0) or 0)
+            except: amt = 0
+            tx = str(val.get("txHash","") or val.get("tx_hash","") or val.get("hash","") or "").strip()
+            cur = str(val.get("currency","USDT") or "USDT")
+            net = str(val.get("network","TRC20") or "TRC20")
+            if not email or amt <= 0 or not tx:
+                return
+            db = get_db()
+            ex = db.execute("SELECT id FROM deposits WHERE tx_hash=?", (tx,)).fetchone()
+            if ex:
+                db.close(); return
+            did = "dep-" + secrets.token_hex(8)
+            db.execute("INSERT INTO deposits (id,email,amount,currency,network,tx_hash,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                       (did, email, amt, cur, net, tx, "Pending", now_iso()))
+            db.commit(); db.close()
+        elif coll == "cape-oreo-withdrawals":
+            email = str(val.get("email","") or "").lower().strip()
+            try: amt = float(val.get("amount", 0) or 0)
+            except: amt = 0
+            wallet = str(val.get("toAddress","") or val.get("address","") or val.get("wallet_address","") or val.get("walletAddress","") or "").strip()
+            cur = str(val.get("currency","USDT") or "USDT")
+            if not email or amt <= 0 or not wallet:
+                return
+            # Idempotency: derive stable id from idempotency_key or reference if present
+            ref = str(val.get("reference","") or val.get("idempotency_key","") or idem_key or "")
+            wid = None
+            if ref:
+                h = hashlib.sha256(ref.encode()).hexdigest()[:16]
+                wid = "wd-" + h
+                db = get_db()
+                ex = db.execute("SELECT id FROM withdrawals WHERE id=?", (wid,)).fetchone()
+                if ex:
+                    db.close(); return
+                db.close()
+            if not wid:
+                wid = "wd-" + secrets.token_hex(8)
+            db = get_db()
+            # Safety: if same email/amount/wallet Pending created in last 2 min (double-submit), skip
+            ex2 = db.execute("SELECT id FROM withdrawals WHERE email=? AND amount=? AND wallet_address=? AND status='Pending' AND created_at >= datetime('now','-2 minutes')", (email, amt, wallet)).fetchone()
+            if ex2 and not ref:
+                db.close(); return
+            db.execute("INSERT INTO withdrawals (id,email,amount,currency,wallet_address,status,created_at) VALUES (?,?,?,?,?,?,?)",
+                       (wid, email, amt, cur, wallet, "Pending", now_iso()))
+            db.commit(); db.close()
+        elif coll == "cape-oreo-kyc":
+            email = str(val.get("email","") or "").lower().strip()
+            fn = str(val.get("fullName","") or val.get("full_name","") or "").strip()
+            it = str(val.get("idType","") or val.get("id_type","") or "").strip()
+            inn = str(val.get("idNumber","") or val.get("id_number","") or "").strip()
+            dob = str(val.get("dob","") or "").strip()
+            co = str(val.get("country","") or "").strip()
+            if not email or len(fn) < 2 or not it or len(inn) < 4 or not dob or not co:
+                return
+            db = get_db()
+            ex = db.execute("SELECT id FROM kyc_submissions WHERE email=? AND id_number=? AND status='Pending'", (email, inn)).fetchone()
+            if ex:
+                db.close(); return
+            kid = "kyc-" + secrets.token_hex(8)
+            db.execute("INSERT INTO kyc_submissions (id,email,full_name,id_type,id_number,dob,country,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                       (kid, email, fn, it, inn, dob, co, "Pending", now_iso()))
+            db.commit(); db.close()
+        elif coll == "cape-oreo-contact-messages":
+            name = str(val.get("name","") or "").strip()
+            email = str(val.get("email","") or "").lower().strip()
+            msg = str(val.get("message","") or val.get("msg","") or "").strip()
+            if not name or not re.match(r"\S+@\S+\.\S+", email) or not msg:
+                return
+            db = get_db()
+            ex = db.execute("SELECT id FROM contact_tickets WHERE email=? AND message=? AND created_at >= datetime('now','-2 minutes')", (email, msg)).fetchone()
+            if ex:
+                db.close(); return
+            tid = "tick-" + secrets.token_hex(8)
+            db.execute("INSERT INTO contact_tickets (id,name,email,message,created_at) VALUES (?,?,?,?,?)",
+                       (tid, name, email, msg, now_iso()))
+            db.commit(); db.close()
+    except Exception:
+        pass
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _cors(self):
@@ -384,6 +490,59 @@ class H(BaseHTTPRequestHandler):
                     except Exception: pass
                 total = sum(float(x.get("amount", 0) or 0) for x in items if x.get("tx_hash") or x.get("hash"))
                 return self._json(200, {"ok": True, "total": total, "count": len([x for x in items if x.get("tx_hash") or x.get("hash")]), "payouts": items, "methodology": "Total and count are computed from payout records with transaction hashes only."})
+            # Fix 3: Payouts creation (owner) - creates collection record read by GET /api/payouts
+            if path == "/api/payouts" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _amt = 0
+                try: _amt = float(body.get("amount", 0) or 0)
+                except: _amt = 0
+                _tx = str(body.get("tx_hash","") or body.get("hash","") or "").strip()
+                _em2 = str(body.get("email","") or "").lower().strip()
+                if _amt <= 0 or not _tx: return self._json(400, {"error": "amount and tx_hash required"})
+                _pay = {"amount": _amt, "tx_hash": _tx, "hash": _tx, "email": _em2, "note": str(body.get("note","") or ""), "created_at": now_iso()}
+                self._put_collection("cape-oreo-payouts", {"value": _pay, "savedAt": now_iso()}, None)
+                self._audit("owner", "payout_create", _em2 or _tx, f"Payout {_amt} {_tx}", self._ip())
+                return self._json(201, {"ok": True, "payout": _pay})
+            # Fix 3: Owner deposits list (all users)
+            if path == "/api/deposits/all" and method == "GET":
+                _oh = query.get("ownerHash", [""])[0] if "ownerHash" in query else ""
+                _ok, _err = self._require_owner({"ownerHash": _oh})
+                if not _ok: return self._json(401, _err)
+                _st = query.get("status", [""])[0]
+                db = get_db()
+                if _st: _rows = db.execute("SELECT * FROM deposits WHERE status=? ORDER BY created_at DESC", (_st,)).fetchall()
+                else: _rows = db.execute("SELECT * FROM deposits ORDER BY created_at DESC").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "deposits": [dict(r) for r in _rows]})
+            # Fix 4: Editor current snapshot - public read, frontend applies it
+            if path == "/api/editor/current" and method == "GET":
+                db = get_db()
+                _row = db.execute("SELECT version, snapshot, note, created_at FROM editor_versions ORDER BY version DESC LIMIT 1").fetchone()
+                db.close()
+                if not _row: return self._json(200, {"ok": True, "version": 0, "snapshot": {}, "note": "", "created_at": None})
+                try: _snap = json.loads(_row["snapshot"])
+                except: _snap = {}
+                return self._json(200, {"ok": True, "version": _row["version"], "snapshot": _snap, "note": _row["note"], "created_at": _row["created_at"]})
+            # Fix 6: SMTP test (owner) - sends test email to SUPPORT_EMAIL
+            if path == "/api/email/test" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _to = str(body.get("to","") or SUPPORT_EMAIL or "").strip()
+                if not _to: return self._json(400, {"error": "to or SUPPORT_EMAIL required"})
+                _res = send_email(_to, "Cape Oreo SMTP test", "SMTP is working. This is a test email from Cape Oreo Investing backend.")
+                return self._json(200, {"ok": True, "email_sent": bool(_res.get("email_sent")), "detail": _res})
+            # Fix 2: Owner wallets list (same as public, owner-gated)
+            if path == "/api/wallets" and method == "GET":
+                _oh = query.get("ownerHash", [""])[0] if "ownerHash" in query else ""
+                _ok, _err = self._require_owner({"ownerHash": _oh})
+                if not _ok: return self._json(401, _err)
+                db = get_db(); _w = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-wallets' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
+                _wl = []
+                if _w:
+                    try: _wl = json.loads(_w["data"]).get("value", [])
+                    except: _wl = []
+                return self._json(200, {"ok": True, "wallets": _wl})
             # Register
             if path == "/api/register" and method == "POST":
                 return self._register(body)
@@ -422,6 +581,17 @@ class H(BaseHTTPRequestHandler):
                 wallets = body.get("wallets")
                 if wallets is None: return self._json(400, {"error": "missing field: wallets - send { ownerHash, wallets }"})
                 self._put_collection("cape-oreo-wallets", {"value": wallets, "savedAt": now_iso()}, body.get("id"))
+                # Fix 2: Bridge wallets to frontend editor-settings so deposit UI sees them via existing loader
+                try:
+                    _db2 = get_db(); _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _db2.close()
+                    _existing = {}; _ex_id = None
+                    if _ex:
+                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
+                        except: _existing = {}
+                        _ex_id = _ex["id"]
+                    _merged = dict(_existing); _merged["depositWallets"] = wallets; _merged["wallets"] = wallets; _merged["savedAt"] = now_iso()
+                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
+                except Exception: pass
                 return self._json(200, {"ok": True, "saved": True})
             # Registration status - owner only
             if path == "/api/registration/status" and method == "POST":
@@ -652,6 +822,32 @@ class H(BaseHTTPRequestHandler):
                 _snap = body.get("snapshot") or body.get("settings") or {}
                 _note = str(body.get("note","") or "Publish")
                 db = get_db(); _ver = db.execute("SELECT COALESCE(MAX(version),0) m FROM editor_versions").fetchone()["m"] + 1; db.execute("INSERT INTO editor_versions (id,version,snapshot,note,created_at,created_by) VALUES (?,?,?,?,?,?)", ("ver-" + secrets.token_hex(8), _ver, json.dumps(_snap), _note, now_iso(), "owner")); db.commit(); db.close()
+                # Fix 4: Bridge editor publish to frontend's cape-oreo-editor-settings so main site applies it on next load.
+                # Frontend merges {site, texts} with defaults, so partial updates are safe. Preserve existing settings.
+                try:
+                    _db2 = get_db(); _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _db2.close()
+                    _existing = {}
+                    _ex_id = None
+                    if _ex:
+                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
+                        except: _existing = {}
+                        _ex_id = _ex["id"]
+                    _site = dict(_existing.get("site", {}) or {}); _texts = dict(_existing.get("texts", {}) or {})
+                    # Map Owner Portal short keys -> frontend keys
+                    if isinstance(_snap, dict):
+                        if _snap.get("heroTitle"): _texts["homeHeroTitle"] = str(_snap.get("heroTitle"))
+                        if _snap.get("heroSubtitle"): _texts["homeHeroSubtitle"] = str(_snap.get("heroSubtitle"))
+                        if _snap.get("announcement"): _texts["homeHeroBadge"] = str(_snap.get("announcement"))
+                        if _snap.get("heroBadge"): _texts["homeHeroBadge"] = str(_snap.get("heroBadge"))
+                        if _snap.get("supportEmail"): _site["supportEmail"] = str(_snap.get("supportEmail")); _site["contactEmail"] = str(_snap.get("supportEmail"))
+                        if _snap.get("contactEmail"): _site["contactEmail"] = str(_snap.get("contactEmail"))
+                        # Also allow direct site/texts in snapshot (advanced JSON)
+                        if isinstance(_snap.get("site"), dict): _site.update(_snap.get("site"))
+                        if isinstance(_snap.get("texts"), dict): _texts.update(_snap.get("texts"))
+                    _merged = dict(_existing); _merged["site"] = _site; _merged["texts"] = _texts; _merged["snapshot"] = _snap; _merged["savedAt"] = now_iso(); _merged["editorVersion"] = _ver
+                    # Keep other keys (faqItems, editorPlans, editorPayouts, depositWallets, bankDeposit) from existing
+                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
+                except Exception: pass
                 self._audit("owner", "editor_publish", f"v{_ver}", _note, self._ip())
                 return self._json(200, {"ok": True, "version": _ver})
             if path == "/api/editor/versions" and method == "GET":
@@ -814,8 +1010,13 @@ class H(BaseHTTPRequestHandler):
             if body.get("idempotency_key"): payload["idempotency_key"] = body["idempotency_key"]
             if method == "PUT" and rid:
                 nid = self._put_collection(coll, payload, rid)
+                try: _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or "")
+                except Exception: pass
                 return self._json(200, {"ok": True, "data": {"id": nid, "value": self._strip_secrets(val) if isinstance(val, dict) else val}})
             nid = self._put_collection(coll, payload, body.get("id"))
+            # Fix 1: mirror frontend collection writes to canonical tables so Owner sees them
+            try: _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or body.get("idempotencyKey","") or "")
+            except Exception: pass
             return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_secrets(val) if isinstance(val, dict) else val}})
         if method == "DELETE" and rid:
             db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll)); db.commit(); db.close()
@@ -1030,12 +1231,28 @@ class H(BaseHTTPRequestHandler):
             if host not in ("api.coingecko.com", "api.alternative.me", "api.frankfurter.app", "query1.finance.yahoo.com"):
                 return self._json(400, {"error": "Proxy host not allowed"})
             upstream = raw
+        elif rest.upper() in ("BTC", "BITCOIN", "ETH", "ETHEREUM", "USDT", "BNB", "SOL", "XRP", "DOGE", "ADA"):
+            _sym_map = {"BTC":"bitcoin","BITCOIN":"bitcoin","ETH":"ethereum","ETHEREUM":"ethereum","USDT":"tether","BNB":"binancecoin","SOL":"solana","XRP":"ripple","DOGE":"dogecoin","ADA":"cardano"}
+            _cid = _sym_map[rest.upper()]
+            upstream = "https://api.coingecko.com/api/v3/simple/price?ids=" + _cid + "&vs_currencies=usd&include_24hr_change=true"
         else:
             return self._json(404, {"error": "Unknown market endpoint"})
         try:
             data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=12))
+            # Persist last good data for restart + stale fallback
+            try:
+                db2 = get_db(); db2.execute("INSERT OR REPLACE INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?)", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
+            except: pass
             return self._json(200, data if isinstance(data, (dict, list)) else {"data": data})
         except Exception as e:
+            # Fix: stale fallback - return last cached (memory or DB) instead of only 502
+            if upstream in MARKET_CACHE:
+                return self._json(200, {"stale": True, "data": MARKET_CACHE[upstream][1], "note": "Stale cache - upstream failed"})
+            try:
+                db2 = get_db(); _r = db2.execute("SELECT data FROM market_cache WHERE key=?", (upstream,)).fetchone(); db2.close()
+                if _r:
+                    return self._json(200, {"stale": True, "data": json.loads(_r["data"]), "note": "Stale cache from DB - upstream failed"})
+            except: pass
             return self._json(502, {"error": f"Market upstream failed: {e}", "fallback": "Showing last known prices in frontend"})
 
 if __name__ == "__main__":
