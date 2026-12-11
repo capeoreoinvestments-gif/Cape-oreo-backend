@@ -396,7 +396,7 @@ def send_email(to, subject, body):
     try:
         msg = EmailMessage(); msg["From"] = os.environ.get("SMTP_FROM", SUPPORT_EMAIL); msg["To"] = to; msg["Subject"] = subject
         msg.set_content(body)
-        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587"))) as s:
+        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=15) as s:
             s.starttls()
             if os.environ.get("SMTP_USER"):
                 s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
