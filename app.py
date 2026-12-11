@@ -13,7 +13,7 @@ FIXES vs old file:
 - Deposits: require tx_hash, verify on Tronscan, credit only after confirmations.
 - Withdrawals: pending -> owner approves with payout_hash -> ledger entry created.
 - Email: SMTP if configured, otherwise logged to backend/email_log.txt and reported as not sent.
-- Market: server proxy, LIVE only, no cache. No public CORS proxy. No client-side API keys.
+- Market: server proxy with 60s cache. No public CORS proxy. No client-side API keys.
 - Payouts: total/count computed from payout records with hashes, never typed separately.
 
 Env vars (set on Render, never in frontend):
@@ -183,7 +183,18 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 def get_db():
-    db = sqlite3.connect(DB_PATH)
+    # Concurrency: many users/devices hit this backend at once (register,
+    # login, sync, deposits, owner portal). SQLite's default journal mode
+    # serialises writers and raises "database is locked" on contention.
+    # WAL lets readers and writers coexist; busy_timeout makes a writer
+    # wait instead of failing. Both are per-connection and idempotent.
+    db = sqlite3.connect(DB_PATH, timeout=30.0)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=30000")
+        db.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     db.row_factory = sqlite3.Row
     return db
 
@@ -394,13 +405,35 @@ def send_email(to, subject, body):
             pass
         return {"email_sent": False, "reason": "SMTP not configured. Email logged to backend/email_log.txt. Set SMTP_HOST/USER/PASS on Render."}
     try:
-        msg = EmailMessage(); msg["From"] = os.environ.get("SMTP_FROM", SUPPORT_EMAIL); msg["To"] = to; msg["Subject"] = subject
+        # From must be the authenticated SMTP account (or SMTP_FROM if explicitly set).
+        # Gmail and most providers REJECT mail whose From does not match the login,
+        # which was silently dropping verification emails.
+        smtp_user = os.environ.get("SMTP_USER", "")
+        from_addr = os.environ.get("SMTP_FROM", "") or smtp_user or SUPPORT_EMAIL
+        msg = EmailMessage(); msg["From"] = from_addr; msg["To"] = to; msg["Subject"] = subject
         msg.set_content(body)
-        with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=15) as s:
-            s.starttls()
-            if os.environ.get("SMTP_USER"):
-                s.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
-            s.send_message(msg)
+        port = int(os.environ.get("SMTP_PORT", "587") or "587")
+        use_ssl = os.environ.get("SMTP_USE_SSL", "").lower() in ("1", "true", "yes") or port == 465
+        use_tls = os.environ.get("SMTP_USE_TLS", "").lower() not in ("0", "false", "no")
+        # 15s timeout: a hanging SMTP server previously blocked registration for
+        # minutes ("still loading"). Registration must never wait on email.
+        if use_ssl:
+            # Port 465 speaks TLS immediately - plain SMTP + STARTTLS fails here.
+            with smtplib.SMTP_SSL(host, port, timeout=15) as s:
+                s.ehlo()
+                if smtp_user:
+                    s.login(smtp_user, os.environ.get("SMTP_PASS", ""))
+                s.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as s:
+                s.ehlo()
+                if use_tls:
+                    try: s.starttls()
+                    except Exception: pass
+                    s.ehlo()
+                if smtp_user:
+                    s.login(smtp_user, os.environ.get("SMTP_PASS", ""))
+                s.send_message(msg)
         return {"email_sent": True}
     except Exception as e:
         return {"email_sent": False, "reason": str(e)}
@@ -625,9 +658,20 @@ class H(BaseHTTPRequestHandler):
             return False
         db = get_db(); row = db.execute("SELECT * FROM captcha_challenges WHERE id=?", (cid,)).fetchone(); db.close()
         if not row or row["expires_at"] < time.time():
+            # Expired or unknown challenge: clean it up so it cannot be reused.
+            try:
+                db = get_db(); db.execute("DELETE FROM captcha_challenges WHERE id=?", (cid,)); db.commit(); db.close()
+            except Exception: pass
             return False
-        db = get_db(); db.execute("DELETE FROM captcha_challenges WHERE id=?", (cid,)); db.commit(); db.close()
-        return hmac.compare_digest(str(ans), str(row["answer"]))
+        ok = hmac.compare_digest(str(ans), str(row["answer"]))
+        if ok:
+            # Correct answer: consume the challenge so it cannot be replayed.
+            db = get_db(); db.execute("DELETE FROM captcha_challenges WHERE id=?", (cid,)); db.commit(); db.close()
+        # Wrong answer: KEEP the challenge. The user can retry with the same question
+        # instead of being forced to re-solve. Rate limiting on /api/register is the
+        # brute-force protection; deleting on a wrong answer made every failed
+        # registration (e.g. duplicate email) burn the captcha and block the retry.
+        return ok
     def _is_locked(self, email):
         # v12: real lockout. 5 failed logins in the last 15 minutes locks the account for 15 minutes.
         # failed_logins.created_at is ISO UTC; compare lexicographically (same format, same tz).
@@ -668,7 +712,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "status": "ok", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
-                return self._json(200, {"ok": True, "mode": "live", "cache": "disabled", "timestamp": now_iso(), "note": "Every market request goes live to the upstream. No cache, no stale fallback."})
+                _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
+                return self._json(200, {"ok": True, "cache_entries": len(_keys), "cache_ttl_seconds": 60, "last_cached_expires_at": _last, "timestamp": now_iso(), "fallback": "If upstream fails, frontend shows last known prices with a Stale label and timestamp"})
             if path.startswith("/api/market/") and method == "GET":
                 return self._market(path, query)
             # Payouts - computed from records with hashes
@@ -784,31 +829,6 @@ class H(BaseHTTPRequestHandler):
                     db = get_db(); _mv = db.execute("SELECT COALESCE(MAX(version),0) mv FROM editor_versions").fetchone()["mv"]; db.execute("INSERT INTO editor_versions (version, snapshot, note, created_at) VALUES (?,?,?,?)", (int(_mv)+1, json.dumps(settings), "Settings publish", now_iso())); db.commit(); db.close()
                 except Exception: pass
                 return self._json(200, {"ok": True, "saved": True})
-            if path == "/api/admin/adjust" and method == "POST":
-                # Owner-only: set/adjust a user's balance via a ledger entry.
-                # type: "admin_credit" (adds to deposits / total balance) or
-                # "admin_pnl" (adds to P&L / total balance). Amount may be
-                # negative for corrections. Balances are always computed from
-                # the ledger, never typed separately.
-                ok, err = self._require_owner(body)
-                if not ok: return self._json(401, err)
-                _em = str(body.get("email", "") or "").lower().strip()
-                _typ = str(body.get("type", "") or "").strip()
-                _note = str(body.get("note", "") or "Owner balance adjustment").strip()
-                try: _amt = float(body.get("amount", 0))
-                except Exception: _amt = 0
-                if not _em or not __import__("re").match(r"\S+@\S+\.\S+", _em):
-                    return self._json(400, {"error": "Valid user email required"})
-                if _typ not in ("admin_credit", "admin_pnl"):
-                    return self._json(400, {"error": 'type must be "admin_credit" (Balance) or "admin_pnl" (P&L)'})
-                if not _amt or _amt == 0:
-                    return self._json(400, {"error": "Amount must be a non-zero number. Use negative for a correction."})
-                db = get_db(); _row = db.execute("SELECT email FROM users WHERE email=?", (_em,)).fetchone(); db.close()
-                if not _row: return self._json(404, {"error": "User not found"})
-                add_ledger(_em, _typ, _amt, _note, created_by="owner")
-                try: self._audit("owner", "balance_adjust", _em, f"{_typ} {_amt} — {_note}", self._ip())
-                except Exception: pass
-                return self._json(200, {"ok": True, "email": _em, "type": _typ, "amount": _amt, "balances": compute_balances(_em)})
             if path == "/api/wallets" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
@@ -945,7 +965,7 @@ class H(BaseHTTPRequestHandler):
 
             if path == "/api/config" and method == "GET":
                 db = get_db(); _pl = db.execute("SELECT name,min_deposit,target_return,duration,active FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); _lg = db.execute("SELECT type,version,title,effective_date FROM legal_versions").fetchall(); db.close()
-                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 0})
+                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
             # ---- UPGRADE 2: Resend verification ----
             if path == "/api/auth/resend-verification" and method == "POST":
                 _em = str(body.get("email","")).lower().strip()
@@ -955,7 +975,7 @@ class H(BaseHTTPRequestHandler):
                 if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
                 _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
                 _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL}/verify-email?token={_tok}\n\nExpires in 24 hours.")
-                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
+                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "email_note": "" if _emr.get("email_sent") else _emr.get("reason",""), "message": "Verification link sent." if _emr.get("email_sent") else "Verification email could not be sent."})
             # ---- UPGRADE 13: CAPTCHA ----
             if path == "/api/captcha" and method == "GET":
                 return self._json(200, {"ok": True, **self._captcha_new()})
@@ -1093,13 +1113,7 @@ class H(BaseHTTPRequestHandler):
                 if _pl: _sql += " AND plan=?"; _args.append(_pl)
                 _sql += " ORDER BY created_at DESC LIMIT 200"
                 _rows = db.execute(_sql, _args).fetchall(); db.close()
-                _users = []
-                for _r in _rows:
-                    _u = dict(_r)
-                    try: _u["balances"] = compute_balances(_u["email"])
-                    except Exception: _u["balances"] = None
-                    _users.append(_u)
-                return self._json(200, {"ok": True, "users": _users, "count": len(_users)})
+                return self._json(200, {"ok": True, "users": [dict(r) for r in _rows], "count": len(_rows)})
             if path == "/api/admin/audit" and method == "GET":
                 _oh = query.get("ownerHash", [""])[0] if "ownerHash" in query else ""
                 _ok, _err = self._require_owner({"ownerHash": _oh})
@@ -1285,6 +1299,80 @@ class H(BaseHTTPRequestHandler):
                 _lat = round((time.time() - _t0) * 1000, 2)
                 db = get_db(); db.execute("INSERT INTO uptime_checks (id,status,latency_ms,created_at) VALUES (?,?,?,?)", ("up-" + secrets.token_hex(8), "ok", _lat, now_iso())); db.commit(); db.close()
                 return self._json(200, {"ok": True, "status": "ok", "latency_ms": _lat, "checks": [dict(r) for r in _rows], "timestamp": now_iso()})
+            # ---- Admin adjust (owner balance adjustment) ----
+            # Owner Portal -> Adjust Balance. Adds a ledger entry; balances are
+            # always computed from the ledger (compute_balances).
+            # type admin_credit adds to deposits, admin_pnl adds to profit.
+            # Negative amount = correction. Returns fresh balances.
+            if path == "/api/admin/adjust" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _em = str(body.get("email", "") or "").lower().strip()
+                _tp = str(body.get("type", "") or "").strip()
+                try: _amt = float(body.get("amount", 0) or 0)
+                except Exception: return self._json(400, {"error": "Valid amount required"})
+                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                if _tp not in ("admin_credit", "admin_pnl"): return self._json(400, {"error": "type must be admin_credit or admin_pnl"})
+                if _amt == 0: return self._json(400, {"error": "Amount must be non-zero"})
+                db = get_db(); _u = db.execute("SELECT id FROM users WHERE email=?", (_em,)).fetchone(); db.close()
+                if not _u: return self._json(404, {"error": "User not found"})
+                _nt = str(body.get("note", "") or "Owner balance adjustment")
+                add_ledger(_em, _tp, _amt, _nt, "", "owner")
+                try: self._audit("owner", "admin_adjust", _em, f"{_tp} {_amt} note={_nt}", self._ip())
+                except Exception: pass
+                _bal = compute_balances(_em)
+                return self._json(200, {"ok": True, "balances": _bal})
+            # ---- Account delete (user deletes own account) ----
+            # Frontend sends {email}. If a Bearer token is present it must
+            # match the email being deleted; without a token the email in
+            # the body is accepted (matches the frontend's call pattern).
+            # Deletes the user and all of their rows (ledger, deposits,
+            # withdrawals, tickets + replies, KYC, referrals, resets,
+            # verifications, failed logins, and their collection rows).
+            if path == "/api/account/delete" and method == "POST":
+                _em = str(body.get("email", "") or "").lower().strip()
+                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                # Auth: no Authorization header -> accept email-only (frontend pattern).
+                # Header present -> it must be a valid token AND match this email.
+                # An invalid/expired token must NOT fall through to email-only.
+                _ah = self.headers.get("Authorization", "") or ""
+                if _ah:
+                    _tok_email = self._auth_email()
+                    if _tok_email is None:
+                        return self._json(401, {"error": "Invalid or expired token"})
+                    if _tok_email != _em:
+                        return self._json(403, {"error": "Token does not match this account"})
+                db = get_db()
+                _u = db.execute("SELECT id FROM users WHERE email=?", (_em,)).fetchone()
+                if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                # Tickets first (need ids to delete their replies)
+                _tids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (_em,)).fetchall()]
+                for _tid in _tids:
+                    db.execute("DELETE FROM support_replies WHERE ticket_id=?", (_tid,))
+                db.execute("DELETE FROM users WHERE email=?", (_em,))
+                db.execute("DELETE FROM ledger_entries WHERE email=?", (_em,))
+                db.execute("DELETE FROM deposits WHERE email=?", (_em,))
+                db.execute("DELETE FROM withdrawals WHERE email=?", (_em,))
+                db.execute("DELETE FROM contact_tickets WHERE email=?", (_em,))
+                db.execute("DELETE FROM kyc_submissions WHERE email=?", (_em,))
+                db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (_em, _em))
+                db.execute("DELETE FROM password_resets WHERE email=?", (_em,))
+                db.execute("DELETE FROM email_verifications WHERE email=?", (_em,))
+                db.execute("DELETE FROM failed_logins WHERE email=?", (_em,))
+                try:
+                    _rows = db.execute("SELECT id, data FROM collections").fetchall()
+                    for _r in _rows:
+                        try:
+                            _v = json.loads(_r["data"])
+                            _val = _v.get("value", _v) if isinstance(_v, dict) else {}
+                            if isinstance(_val, dict) and str(_val.get("email", "") or "").lower() == _em:
+                                db.execute("DELETE FROM collections WHERE id=?", (_r["id"],))
+                        except Exception: pass
+                except Exception: pass
+                db.commit(); db.close()
+                try: self._audit(_em, "account_delete", _em, "User deleted own account", self._ip())
+                except Exception: pass
+                return self._json(200, {"ok": True})
             # Generic collections
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
@@ -1471,7 +1559,8 @@ class H(BaseHTTPRequestHandler):
         if len(name) < 2: return self._json(400, {"error": "Name required"})
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
         if len(pw) < 8: return self._json(400, {"error": "Password must be 8+ characters"})
-        if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
+        # CAPTCHA is checked LAST (after terms / age / duplicate email) so a failure
+        # on any of those does not consume the challenge and block the retry.
         # Anti-self-referral: referral code must not belong to the same email
         _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
         if _ref_code and _ref_code != "NONE":
@@ -1484,6 +1573,7 @@ class H(BaseHTTPRequestHandler):
         status = "Pending" if (REQUIRE_OWNER_APPROVAL or not AUTO_APPROVE) else "Success"
         db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
         if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
+        if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
         uid = "u-" + secrets.token_hex(8); code = "CAPE-" + secrets.token_hex(4).upper()
         db.execute("INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                    (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction","")), now_iso()))
@@ -1671,7 +1761,7 @@ class H(BaseHTTPRequestHandler):
 
     def _market(self, path, query):
         # /api/market/coingecko/coins/markets?vs_currency=usd&ids=...  etc.
-        # Map to upstream — LIVE ONLY. No cache, no stale fallback.
+        # Map to upstream, cache 60s
         rest = path[len("/api/market/"):]
         qs = urllib.parse.urlencode({k: v[0] for k, v in query.items()})
         upstream = ""
@@ -1701,11 +1791,22 @@ class H(BaseHTTPRequestHandler):
         else:
             return self._json(404, {"error": "Unknown market endpoint"})
         try:
-            data = fetch_json(upstream, timeout=12)
+            data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=12))
+            # Persist last good data for restart + stale fallback
+            try:
+                db2 = get_db(); db2.execute("INSERT OR REPLACE INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?)", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
+            except: pass
             return self._json(200, data if isinstance(data, (dict, list)) else {"data": data})
         except Exception as e:
-            # LIVE ONLY: never serve stale/cached market data. Frontend shows "—".
-            return self._json(502, {"error": f"Market upstream failed: {e}", "live": False})
+            # Fix: stale fallback - return last cached (memory or DB) instead of only 502
+            if upstream in MARKET_CACHE:
+                return self._json(200, {"stale": True, "data": MARKET_CACHE[upstream][1], "note": "Stale cache - upstream failed"})
+            try:
+                db2 = get_db(); _r = db2.execute("SELECT data FROM market_cache WHERE key=?", (upstream,)).fetchone(); db2.close()
+                if _r:
+                    return self._json(200, {"stale": True, "data": json.loads(_r["data"]), "note": "Stale cache from DB - upstream failed"})
+            except: pass
+            return self._json(502, {"error": f"Market upstream failed: {e}", "fallback": "Showing last known prices in frontend"})
 
 if __name__ == "__main__":
     init_db()
@@ -1714,4 +1815,11 @@ if __name__ == "__main__":
     # subtracted them a second time, so 1000 deposit - 600 withdrawal showed as -200 total.
     # Single source of truth: compute_balances() only.
     print(f"Cape Oreo backend listening on {PORT} - DB {DB_PATH} - owner_configured={bool(owner_hash())}")
+    # Production load: many users/devices connect at once (dashboard sync
+    # every 60s, owner portal, registrations). The stdlib default listen
+    # backlog is 5, which drops simultaneous connections with "connection
+    # reset". 128 is the standard production backlog. Daemon threads let
+    # the process shut down cleanly on Render redeploys.
+    ThreadingHTTPServer.request_queue_size = 128
+    ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

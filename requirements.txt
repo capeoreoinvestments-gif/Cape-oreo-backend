@@ -1,1 +1,2 @@
-# Cape Oreo backend — Python stdlib only, no third-party dependencies.
+# Cape Oreo backend - Python standard library only. No third-party packages.
+# Render will skip installing anything. Keep this file so Render detects Python.
