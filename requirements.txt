@@ -1,0 +1,1 @@
+# Cape Oreo backend — Python stdlib only, no third-party dependencies.
