@@ -13,7 +13,7 @@ FIXES vs old file:
 - Deposits: require tx_hash, verify on Tronscan, credit only after confirmations.
 - Withdrawals: pending -> owner approves with payout_hash -> ledger entry created.
 - Email: SMTP if configured, otherwise logged to backend/email_log.txt and reported as not sent.
-- Market: server proxy with 60s cache. No public CORS proxy. No client-side API keys.
+- Market: server proxy, LIVE only, no cache. No public CORS proxy. No client-side API keys.
 - Payouts: total/count computed from payout records with hashes, never typed separately.
 
 Env vars (set on Render, never in frontend):
@@ -668,8 +668,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "status": "ok", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
-                _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
-                return self._json(200, {"ok": True, "cache_entries": len(_keys), "cache_ttl_seconds": 60, "last_cached_expires_at": _last, "timestamp": now_iso(), "fallback": "If upstream fails, frontend shows last known prices with a Stale label and timestamp"})
+                return self._json(200, {"ok": True, "mode": "live", "cache": "disabled", "timestamp": now_iso(), "note": "Every market request goes live to the upstream. No cache, no stale fallback."})
             if path.startswith("/api/market/") and method == "GET":
                 return self._market(path, query)
             # Payouts - computed from records with hashes
@@ -765,60 +764,6 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
                 if not row: return self._json(404, {"error": "User not found"})
                 return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
-            # POST /api/account/delete — owner (ownerHash) deletes by id or email; a user deletes only their own account.
-            if path == "/api/account/delete" and method == "POST":
-                _ok_o, _err_o = self._require_owner(body)
-                _target_email = str(body.get("email", "") or "").strip().lower()
-                _req = self._auth_email()
-                if _ok_o:
-                    if not _target_email and body.get("id"):
-                        _dbx = get_db(); _rowx = _dbx.execute("SELECT data FROM collections WHERE id=? AND collection='cape-oreo-terminal-accounts'", (str(body.get("id")),)).fetchone(); _dbx.close()
-                        if _rowx:
-                            try:
-                                _vx = json.loads(_rowx["data"]); _vv = _vx.get("value", _vx) if isinstance(_vx, dict) else {}
-                            except Exception: _vv = {}
-                            _target_email = str(_vv.get("email", "") or "").strip().lower()
-                    if not _target_email: return self._json(400, {"error": "Email or account id required"})
-                else:
-                    if not _req: return self._json(401, {"error": "Login required"})
-                    if _target_email and _target_email != _req.lower(): return self._json(403, {"error": "You can only delete your own account"})
-                    _target_email = _req.lower()
-                _dbd = get_db()
-                _dbd.execute("DELETE FROM users WHERE email=?", (_target_email,))
-                try: _dbd.execute("DELETE FROM email_verifications WHERE email=?", (_target_email,))
-                except Exception: pass
-                try: _dbd.execute("DELETE FROM withdrawals WHERE email=?", (_target_email,))
-                except Exception: pass
-                try: _dbd.execute("DELETE FROM deposits WHERE email=?", (_target_email,))
-                except Exception: pass
-                for _coll in ("cape-oreo-terminal-accounts", "cape-oreo-registrations", "cape-oreo-pending-registrations", "cape-oreo-deposits", "cape-oreo-withdrawals", "cape-oreo-kyc", "cape-oreo-logins"):
-                    try:
-                        _rows = _dbd.execute("SELECT id, data FROM collections WHERE collection=?", (_coll,)).fetchall()
-                        for _r in _rows:
-                            try: _dv = json.loads(_r["data"])
-                            except Exception: continue
-                            _vv = _dv.get("value", _dv) if isinstance(_dv, dict) else {}
-                            if str(_vv.get("email", "") or "").strip().lower() == _target_email:
-                                _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (_r["id"], _coll))
-                    except Exception: pass
-                _dbd.commit(); _dbd.close()
-                return self._json(200, {"ok": True, "deleted": _target_email})
-            # POST /api/profile/update — logged-in user updates name and/or password.
-            if path == "/api/profile/update" and method == "POST":
-                _email = self._auth_email()
-                if not _email: return self._json(401, {"error": "Login required"})
-                _dbp = get_db(); _rowp = _dbp.execute("SELECT * FROM users WHERE email=?", (_email,)).fetchone()
-                if not _rowp: _dbp.close(); return self._json(404, {"error": "User not found"})
-                _name = str(body.get("name", "") or "").strip()
-                _cur = str(body.get("current_password", "") or "")
-                _new = str(body.get("new_password", "") or "")
-                if _name and len(_name) < 2: _dbp.close(); return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and len(_new) < 8: _dbp.close(); return self._json(400, {"error": "New password must be at least 8 characters"})
-                if _new and not verify_password(_cur, _rowp["password_hash"]): _dbp.close(); return self._json(401, {"error": "Current password is incorrect"})
-                if _name: _dbp.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_name, now_iso(), _email))
-                if _new: _dbp.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _email))
-                _dbp.commit(); _dbp.close()
-                return self._json(200, {"ok": True})
             # Settings / wallets - owner only, no bypass
             # Owner verify - Editor unlock
             if path == "/api/owner/verify" and method == "POST":
@@ -975,7 +920,7 @@ class H(BaseHTTPRequestHandler):
 
             if path == "/api/config" and method == "GET":
                 db = get_db(); _pl = db.execute("SELECT name,min_deposit,target_return,duration,active FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); _lg = db.execute("SELECT type,version,title,effective_date FROM legal_versions").fetchall(); db.close()
-                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
+                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 0})
             # ---- UPGRADE 2: Resend verification ----
             if path == "/api/auth/resend-verification" and method == "POST":
                 _em = str(body.get("email","")).lower().strip()
@@ -1695,7 +1640,7 @@ class H(BaseHTTPRequestHandler):
 
     def _market(self, path, query):
         # /api/market/coingecko/coins/markets?vs_currency=usd&ids=...  etc.
-        # Map to upstream, cache 60s
+        # Map to upstream — LIVE ONLY. No cache, no stale fallback.
         rest = path[len("/api/market/"):]
         qs = urllib.parse.urlencode({k: v[0] for k, v in query.items()})
         upstream = ""
@@ -1725,22 +1670,11 @@ class H(BaseHTTPRequestHandler):
         else:
             return self._json(404, {"error": "Unknown market endpoint"})
         try:
-            data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=12))
-            # Persist last good data for restart + stale fallback
-            try:
-                db2 = get_db(); db2.execute("INSERT OR REPLACE INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?)", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
-            except: pass
+            data = fetch_json(upstream, timeout=12)
             return self._json(200, data if isinstance(data, (dict, list)) else {"data": data})
         except Exception as e:
-            # Fix: stale fallback - return last cached (memory or DB) instead of only 502
-            if upstream in MARKET_CACHE:
-                return self._json(200, {"stale": True, "data": MARKET_CACHE[upstream][1], "note": "Stale cache - upstream failed"})
-            try:
-                db2 = get_db(); _r = db2.execute("SELECT data FROM market_cache WHERE key=?", (upstream,)).fetchone(); db2.close()
-                if _r:
-                    return self._json(200, {"stale": True, "data": json.loads(_r["data"]), "note": "Stale cache from DB - upstream failed"})
-            except: pass
-            return self._json(502, {"error": f"Market upstream failed: {e}", "fallback": "Showing last known prices in frontend"})
+            # LIVE ONLY: never serve stale/cached market data. Frontend shows "—".
+            return self._json(502, {"error": f"Market upstream failed: {e}", "live": False})
 
 if __name__ == "__main__":
     init_db()
