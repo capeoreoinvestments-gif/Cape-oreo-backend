@@ -784,6 +784,31 @@ class H(BaseHTTPRequestHandler):
                     db = get_db(); _mv = db.execute("SELECT COALESCE(MAX(version),0) mv FROM editor_versions").fetchone()["mv"]; db.execute("INSERT INTO editor_versions (version, snapshot, note, created_at) VALUES (?,?,?,?)", (int(_mv)+1, json.dumps(settings), "Settings publish", now_iso())); db.commit(); db.close()
                 except Exception: pass
                 return self._json(200, {"ok": True, "saved": True})
+            if path == "/api/admin/adjust" and method == "POST":
+                # Owner-only: set/adjust a user's balance via a ledger entry.
+                # type: "admin_credit" (adds to deposits / total balance) or
+                # "admin_pnl" (adds to P&L / total balance). Amount may be
+                # negative for corrections. Balances are always computed from
+                # the ledger, never typed separately.
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401, err)
+                _em = str(body.get("email", "") or "").lower().strip()
+                _typ = str(body.get("type", "") or "").strip()
+                _note = str(body.get("note", "") or "Owner balance adjustment").strip()
+                try: _amt = float(body.get("amount", 0))
+                except Exception: _amt = 0
+                if not _em or not __import__("re").match(r"\S+@\S+\.\S+", _em):
+                    return self._json(400, {"error": "Valid user email required"})
+                if _typ not in ("admin_credit", "admin_pnl"):
+                    return self._json(400, {"error": 'type must be "admin_credit" (Balance) or "admin_pnl" (P&L)'})
+                if not _amt or _amt == 0:
+                    return self._json(400, {"error": "Amount must be a non-zero number. Use negative for a correction."})
+                db = get_db(); _row = db.execute("SELECT email FROM users WHERE email=?", (_em,)).fetchone(); db.close()
+                if not _row: return self._json(404, {"error": "User not found"})
+                add_ledger(_em, _typ, _amt, _note, created_by="owner")
+                try: self._audit("owner", "balance_adjust", _em, f"{_typ} {_amt} — {_note}", self._ip())
+                except Exception: pass
+                return self._json(200, {"ok": True, "email": _em, "type": _typ, "amount": _amt, "balances": compute_balances(_em)})
             if path == "/api/wallets" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
@@ -1068,7 +1093,13 @@ class H(BaseHTTPRequestHandler):
                 if _pl: _sql += " AND plan=?"; _args.append(_pl)
                 _sql += " ORDER BY created_at DESC LIMIT 200"
                 _rows = db.execute(_sql, _args).fetchall(); db.close()
-                return self._json(200, {"ok": True, "users": [dict(r) for r in _rows], "count": len(_rows)})
+                _users = []
+                for _r in _rows:
+                    _u = dict(_r)
+                    try: _u["balances"] = compute_balances(_u["email"])
+                    except Exception: _u["balances"] = None
+                    _users.append(_u)
+                return self._json(200, {"ok": True, "users": _users, "count": len(_users)})
             if path == "/api/admin/audit" and method == "GET":
                 _oh = query.get("ownerHash", [""])[0] if "ownerHash" in query else ""
                 _ok, _err = self._require_owner({"ownerHash": _oh})
