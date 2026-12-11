@@ -1,0 +1,30 @@
+CAPE OREO — RENDER DEPLOY (backend v12.1)
+===========================================
+Upload ALL files in this zip to your Render web service.
+Layout is flat: app.py at the root.
+
+Contents:
+  app.py            - backend v12.1 (stdlib only, no pip deps)
+  requirements.txt  - stdlib only note
+  render.yaml       - service definition (startCommand: python app.py)
+
+Deploy:
+  1. Replace app.py on Render (or push this zip's files to your repo).
+  2. Start command: python app.py
+  3. In Render Dashboard > Environment, set (never in code):
+       JWT_SECRET       (or let render.yaml generate it)
+       CORS_ORIGINS     = https://1investor.capeoreoinvestments.workers.dev
+       FRONTEND_URL     = https://1investor.capeoreoinvestments.workers.dev
+       SUPPORT_EMAIL    = capeoreoinvestments@gmail.com
+       AUTO_APPROVE     = true
+       ONE of: OWNER_HASH=sha256 hex of your owner passcode
+               OR OWNER_PASSCODE=your owner passcode
+       Optional SMTP: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM
+  4. Deploy, wait for the service to wake, then check:
+       /api/health  -> {"ok": true, ...}
+  5. Then deploy the Cloudflare zip.
+
+Notes:
+  - Balance: deposits minus paid withdrawals (pending withdrawals reserve funds).
+  - Owner passcode can be changed from Owner Portal > Security (real API).
+  - Bank config accepts bankName/bank_name style keys.

@@ -3,7 +3,7 @@ services:
     name: cape-oreo-backend-3
     env: python
     buildCommand: ""
-    startCommand: python backend/app.py
+    startCommand: python app.py
     envVars:
       - key: JWT_SECRET
         generateValue: true
