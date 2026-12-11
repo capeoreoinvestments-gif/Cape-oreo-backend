@@ -765,6 +765,60 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
                 if not row: return self._json(404, {"error": "User not found"})
                 return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
+            # POST /api/account/delete — owner (ownerHash) deletes by id or email; a user deletes only their own account.
+            if path == "/api/account/delete" and method == "POST":
+                _ok_o, _err_o = self._require_owner(body)
+                _target_email = str(body.get("email", "") or "").strip().lower()
+                _req = self._auth_email()
+                if _ok_o:
+                    if not _target_email and body.get("id"):
+                        _dbx = get_db(); _rowx = _dbx.execute("SELECT data FROM collections WHERE id=? AND collection='cape-oreo-terminal-accounts'", (str(body.get("id")),)).fetchone(); _dbx.close()
+                        if _rowx:
+                            try:
+                                _vx = json.loads(_rowx["data"]); _vv = _vx.get("value", _vx) if isinstance(_vx, dict) else {}
+                            except Exception: _vv = {}
+                            _target_email = str(_vv.get("email", "") or "").strip().lower()
+                    if not _target_email: return self._json(400, {"error": "Email or account id required"})
+                else:
+                    if not _req: return self._json(401, {"error": "Login required"})
+                    if _target_email and _target_email != _req.lower(): return self._json(403, {"error": "You can only delete your own account"})
+                    _target_email = _req.lower()
+                _dbd = get_db()
+                _dbd.execute("DELETE FROM users WHERE email=?", (_target_email,))
+                try: _dbd.execute("DELETE FROM email_verifications WHERE email=?", (_target_email,))
+                except Exception: pass
+                try: _dbd.execute("DELETE FROM withdrawals WHERE email=?", (_target_email,))
+                except Exception: pass
+                try: _dbd.execute("DELETE FROM deposits WHERE email=?", (_target_email,))
+                except Exception: pass
+                for _coll in ("cape-oreo-terminal-accounts", "cape-oreo-registrations", "cape-oreo-pending-registrations", "cape-oreo-deposits", "cape-oreo-withdrawals", "cape-oreo-kyc", "cape-oreo-logins"):
+                    try:
+                        _rows = _dbd.execute("SELECT id, data FROM collections WHERE collection=?", (_coll,)).fetchall()
+                        for _r in _rows:
+                            try: _dv = json.loads(_r["data"])
+                            except Exception: continue
+                            _vv = _dv.get("value", _dv) if isinstance(_dv, dict) else {}
+                            if str(_vv.get("email", "") or "").strip().lower() == _target_email:
+                                _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (_r["id"], _coll))
+                    except Exception: pass
+                _dbd.commit(); _dbd.close()
+                return self._json(200, {"ok": True, "deleted": _target_email})
+            # POST /api/profile/update — logged-in user updates name and/or password.
+            if path == "/api/profile/update" and method == "POST":
+                _email = self._auth_email()
+                if not _email: return self._json(401, {"error": "Login required"})
+                _dbp = get_db(); _rowp = _dbp.execute("SELECT * FROM users WHERE email=?", (_email,)).fetchone()
+                if not _rowp: _dbp.close(); return self._json(404, {"error": "User not found"})
+                _name = str(body.get("name", "") or "").strip()
+                _cur = str(body.get("current_password", "") or "")
+                _new = str(body.get("new_password", "") or "")
+                if _name and len(_name) < 2: _dbp.close(); return self._json(400, {"error": "Name must be at least 2 characters"})
+                if _new and len(_new) < 8: _dbp.close(); return self._json(400, {"error": "New password must be at least 8 characters"})
+                if _new and not verify_password(_cur, _rowp["password_hash"]): _dbp.close(); return self._json(401, {"error": "Current password is incorrect"})
+                if _name: _dbp.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_name, now_iso(), _email))
+                if _new: _dbp.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _email))
+                _dbp.commit(); _dbp.close()
+                return self._json(200, {"ok": True})
             # Settings / wallets - owner only, no bypass
             # Owner verify - Editor unlock
             if path == "/api/owner/verify" and method == "POST":
