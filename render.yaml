@@ -1,52 +1,11 @@
-# Cape Oreo Investing - backend (Render)
-# Pairs with the Cloudflare frontend: https://1investor.capeoreoinvestments.workers.dev
-# Layout: app.py lives at the repo ROOT. Render runs: python app.py
-# The backend stores its database at /data/cape_oreo.db when this disk exists,
-# otherwise next to app.py. The disk is what keeps registrations, logins,
-# balances and deposits alive across restarts and redeploys.
-# NOTE: Render persistent disks need a paid plan (Starter or higher).
-# Without the disk, the database is ephemeral and registrations will be
-# lost when Render restarts the service. Keep the disks block below.
-
 services:
   - type: web
     name: cape-oreo-backend-3
     env: python
-    region: frankfurt
-    buildCommand: ""
-    startCommand: python app.py
-    disks:
-      - name: cape-oreo-data
-        mountPath: /data
-        sizeGB: 1
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     envVars:
-      # --- Secrets: set these in the Render dashboard (Dashboard -> Service -> Environment).
-      # sync: false means the value is NOT stored in this file / GitHub.
-      - key: JWT_SECRET
-        sync: false
-      - key: OWNER_PASSCODE
-        sync: false
-      # --- SMTP (email verification, password reset, deposit/withdraw notices).
-      # For Gmail: SMTP_HOST=smtp.gmail.com, SMTP_PORT=587, SMTP_USER=your Gmail,
-      # SMTP_PASS=your Gmail App Password (not your normal password).
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_PORT
-        value: "587"
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASS
-        sync: false
-      - key: SMTP_FROM
-        sync: false
-      # --- Public / non-secret settings.
-      - key: CORS_ORIGINS
-        value: https://1investor.capeoreoinvestments.workers.dev
       - key: FRONTEND_URL
         value: https://1investor.capeoreoinvestments.workers.dev
       - key: SUPPORT_EMAIL
         value: capeoreoinvestments@gmail.com
-      - key: AUTO_APPROVE
-        value: "true"
-      - key: REQUIRE_OWNER_APPROVAL
-        value: "false"
