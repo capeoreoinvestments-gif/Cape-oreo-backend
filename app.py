@@ -43,7 +43,9 @@ DATA_FILE = os.environ.get("DATA_FILE", os.path.join(BASE_DIR, "data.json"))
 # Set DATA_FILE=/data/data.json + Render Disk at /data for persistence across deploys.
 # On Render free tier without a Disk, data.json is ephemeral and is lost on restart/redeploy.
 
-OWNER_PASSCODE = os.environ.get("OWNER_PASSCODE", "482913")
+OWNER_PASSCODE = os.environ.get("OWNER_PASSCODE", "").strip()
+# If unset, owner operations are disabled rather than protected by a public default.
+_OWNER_DISABLED_SECRET = secrets.token_hex(32)
 FRONTEND_URL = os.environ.get(
     "FRONTEND_URL", "https://1investor.capeoreoinvestments.workers.dev"
 )
@@ -176,8 +178,13 @@ def _to_float(v):
 
 def _flatten(rec):
     v = dict(rec.get("value") or {})
-    out = {"id": rec.get("id"), "createdAt": rec.get("createdAt", ""), "updatedAt": rec.get("updatedAt", "")}
+    created = rec.get("createdAt", "")
+    updated = rec.get("updatedAt", "")
+    out = {"id": rec.get("id"), "createdAt": created, "updatedAt": updated,
+           "created_at": created, "updated_at": updated}
     out.update(v)
+    # Preserve the frontend's timestamp aliases even when the record value has no date.
+    out.setdefault("date", created)
     return out
 
 
@@ -227,7 +234,7 @@ def err(message, status=400):
 
 
 def owner_hash():
-    return sha256_hex(OWNER_PASSCODE)
+    return sha256_hex(OWNER_PASSCODE if OWNER_PASSCODE else _OWNER_DISABLED_SECRET)
 
 
 def is_owner(body=None):
@@ -399,10 +406,17 @@ def notify_owner(subject, text):
 # ---------------------------------------------------------------- CORS
 @app.after_request
 def _cors(resp):
-    resp.headers["Access-Control-Allow-Origin"] = "*"
+    allowed = {x.strip().rstrip("/") for x in (os.environ.get("CORS_ORIGINS", FRONTEND_URL) or "").split(",") if x.strip()}
+    origin = (request.headers.get("Origin") or "").rstrip("/")
+    if origin and origin in allowed:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        resp.headers["Vary"] = "Origin"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
     resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
     resp.headers["Access-Control-Max-Age"] = "86400"
+    if request.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
 
 
@@ -684,6 +698,8 @@ def settings():
     if request.method == "GET":
         return ok({"settings": _store["settings"], **_store["settings"]})
     b = json_body()
+    if not is_owner(b):
+        return err("Incorrect passcode.", 401)
     with _store_lock:
         incoming = b.get("settings") if isinstance(b.get("settings"), dict) else b
         for k in ("ownerHash",):
@@ -698,6 +714,8 @@ def wallets():
     if request.method == "GET":
         return ok({"wallets": _store["wallets"]})
     b = json_body()
+    if not is_owner(b):
+        return err("Incorrect passcode.", 401)
     ws = b.get("wallets")
     if ws is None:
         ws = b.get("depositWallets")
@@ -737,8 +755,9 @@ def payouts():
             total += float(str(row.get("amount", 0)).replace("$", "").replace(",", ""))
         except Exception:
             pass
-    return ok({"payouts": p, "total": total, "count": len(p),
-               "methodology": "Computed from hashed payout records."})
+    return ok({"payouts": p, "total": total, "total_paid": total,
+               "count": len(p), "payout_count": len(p),
+               "methodology": "Computed from published payout records; not proof of independently verified payments."})
 
 
 @route("/api/config", methods=["GET", "OPTIONS"])
@@ -769,7 +788,8 @@ def home_stats():
 
 @route("/api/editor/current", methods=["GET", "OPTIONS"])
 def editor_current():
-    return ok({"settings": _store["settings"], **_store["settings"]})
+    settings_snapshot = dict(_store["settings"])
+    return ok({"settings": settings_snapshot, "snapshot": settings_snapshot, **settings_snapshot})
 
 
 @route("/api/editor/publish", methods=["POST", "OPTIONS"])
@@ -948,6 +968,8 @@ def collection_item(name, rid):
 @route("/api/registration/status", methods=["POST", "OPTIONS"])
 def registration_status():
     b = json_body()
+    if not is_owner(b):
+        return err("Incorrect passcode.", 401)
     email = str(b.get("email", "") or "").strip().lower()
     status = str(b.get("status", "") or "")
     if not email or not status:
@@ -1016,6 +1038,11 @@ def account_delete():
 @route("/api/deposit/request", methods=["POST", "OPTIONS"])
 def deposit_request():
     b = json_body()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in before submitting a deposit request.", 401)
+    if str(b.get("email", "")).strip().lower() != str(user.get("email", "")).lower():
+        return err("Account does not match the signed-in user.", 403)
     rec = {"id": secrets.token_hex(8), "value": {**b, "status": "Pending",
            "type": "Deposit", "date": now_iso()}, "idempotency_key": None,
            "createdAt": now_iso(), "updatedAt": now_iso()}
@@ -1030,6 +1057,11 @@ def deposit_request():
 @route("/api/withdraw/request", methods=["POST", "OPTIONS"])
 def withdraw_request():
     b = json_body()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in before submitting a withdrawal request.", 401)
+    if str(b.get("email", "")).strip().lower() != str(user.get("email", "")).lower():
+        return err("Account does not match the signed-in user.", 403)
     rec = {"id": secrets.token_hex(8), "value": {**b, "status": "Pending",
            "type": "Withdrawal", "date": now_iso()}, "idempotency_key": None,
            "createdAt": now_iso(), "updatedAt": now_iso()}
@@ -1045,24 +1077,38 @@ def withdraw_request():
 def profile_update():
     b = json_body()
     user = user_for_token(bearer_token())
-    email = str(b.get("email", "") or (user or {}).get("email", "") or "").strip().lower()
-    if not email:
-        return err("Email is required.", 400)
+    if not user:
+        return err("Sign in to update your profile.", 401)
+    email = str(user.get("email", "")).strip().lower()
     with _store_lock:
         _r, u = find_user_by_email(email)
         if not u:
             return err("Account not found.", 404)
-        for k in ("name", "plan", "phone", "country", "dateOfBirth", "address"):
+        for k in ("name", "phone", "country", "dateOfBirth", "address"):
             if k in b:
                 u[k] = b[k]
+        new_pw = str(b.get("new_password", "") or "")
+        if new_pw:
+            current_pw = str(b.get("current_password", "") or "")
+            if len(new_pw) < 8:
+                return err("New password must be at least 8 characters.", 400)
+            if not verify_password(u.get("passwordHash", ""), current_pw):
+                return err("Current password is incorrect.", 401)
+            u["passwordHash"] = hash_password(new_pw)
+            # Revoke all existing sessions after a password change.
+            _store["tokens"] = {t: v for t, v in _store["tokens"].items() if v.get("email") != email}
         _save_store()
     return ok({"user": public_user(u)})
-
 
 @route("/api/kyc/submit", methods=["POST", "OPTIONS"])
 def kyc_submit():
     b = json_body()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in before submitting identity verification.", 401)
     email = str(b.get("email", "") or "").strip().lower()
+    if email != str(user.get("email", "")).lower():
+        return err("Account does not match the signed-in user.", 403)
     if not email:
         return err("Email is required.", 400)
     rec = {"id": secrets.token_hex(8), "value": {**b, "status": "Pending",
@@ -1077,7 +1123,10 @@ def kyc_submit():
 
 @route("/api/kyc/status", methods=["GET", "OPTIONS"])
 def kyc_status():
-    email = str(request.args.get("email", "") or "").strip().lower()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in to view verification status.", 401)
+    email = str(user.get("email", "")).strip().lower()
     st = "Not submitted"
     for r in _store["collections"].get("cape-oreo-kyc", []):
         v = r.get("value") or {}
@@ -1175,12 +1224,16 @@ def referral_terms():
 
 @route("/api/tickets/my", methods=["GET", "OPTIONS"])
 def tickets_my():
-    email = str(request.args.get("email", "") or "").strip().lower()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in to view your support tickets.", 401)
+    email = str(user.get("email", "")).strip().lower()
     out = []
     for r in _store["collections"].get("cape-oreo-tickets", []):
         v = r.get("value") or {}
         if str(v.get("email", "")).lower() == email:
-            out.append({"id": r["id"], **v})
+            out.append({"id": r["id"], "created_at": r.get("createdAt", ""),
+                        "createdAt": r.get("createdAt", ""), **v})
     return ok({"tickets": out})
 
 
@@ -1188,6 +1241,10 @@ def tickets_my():
 @route("/api/tickets", methods=["POST", "OPTIONS"])
 def tickets_create():
     b = json_body()
+    user = user_for_token(bearer_token())
+    if not user:
+        return err("Sign in before creating a support ticket.", 401)
+    b["email"] = str(user.get("email", "")).lower()
     rec = {"id": secrets.token_hex(8), "value": {**b, "status": "Open",
            "date": now_iso()}, "idempotency_key": None,
            "createdAt": now_iso(), "updatedAt": now_iso()}
@@ -1504,12 +1561,7 @@ def tickets_list_owner():
 @route("/api/tickets/<tid>/reply", methods=["POST", "OPTIONS"])
 def tickets_reply(tid):
     b = json_body()
-    is_own = False
-    try:
-        is_own = is_owner(b) or _is_owner_request()
-    except Exception:
-        is_own = False
-    if not is_own and str(b.get("author", "")) != "Owner":
+    if not is_owner(b):
         return err("Incorrect passcode.", 401)
     msg = str(b.get("message", "") or b.get("reply", "") or "").strip()
     if not msg:
