@@ -1,6 +1,6 @@
 """
 Cape Oreo Investing - Canonical backend v12.1 (Render)
-Stdlib only, no Flask dependency. Run:  python backend/app.py   (PORT env, default 10000)
+PostgreSQL backend via psycopg 3. Run: python app.py (PORT env, default 10000)
 Deploy on Render as a Python Web Service, Start Command: python backend/app.py
 
 FIXES vs old file:
@@ -21,7 +21,7 @@ Env vars (set on Render, never in frontend):
   OWNER_PASSCODE        plain passcode, hashed in memory on boot (set one, not both in code)
   JWT_SECRET            long random string for auth tokens (required in production)
   CORS_ORIGINS          comma list, default https://1investor.capeoreoinvestments.workers.dev
-  DB_PATH               default backend/cape_oreo.db
+  DATABASE_URL          Supabase PostgreSQL connection string (session pooler, port 5432)
   SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, SUPPORT_EMAIL
   TRONSCAN_API_KEY      optional
   REQUIRE_OWNER_APPROVAL  "true" to hold new registrations as Pending until owner approves
@@ -30,20 +30,17 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, sqlite3, hashlib, hmac, secrets, time, re, smtplib, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, urllib.request, urllib.parse, urllib.error
+import psycopg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 PORT = int(os.environ.get("PORT", "10000"))
-# v12: prefer Render persistent disk /data when it exists, else local backend file.
-# Without a disk the SQLite file lives on the ephemeral instance and a restart can wipe it.
-# render.yaml must declare a disk at /data (see v12 render.yaml).
-def _default_db_path():
-    if os.path.isdir("/data"):
-        return "/data/cape_oreo.db"
-    return os.path.join(os.path.dirname(__file__), "cape_oreo.db")
-DB_PATH = os.environ.get("DB_PATH", _default_db_path())
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL is required; configure the Supabase PostgreSQL session-pooler URL in Render.")
+
 JWT_SECRET = os.environ.get("JWT_SECRET", "")
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "https://1investor.capeoreoinvestments.workers.dev").split(",") if o.strip()]
 FRONTEND_URL = os.environ.get("FRONTEND_URL", "https://1investor.capeoreoinvestments.workers.dev")
@@ -161,24 +158,48 @@ RATE = {}  # (ip, kind) -> [timestamps]
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
-def get_db():
-    # Concurrency: many users/devices hit this backend at once (register,
-    # login, sync, deposits, owner portal). SQLite's default journal mode
-    # serialises writers and raises "database is locked" on contention.
-    # WAL lets readers and writers coexist; busy_timeout makes a writer
-    # wait instead of failing. Both are per-connection and idempotent.
-    db = sqlite3.connect(DB_PATH, timeout=30.0)
-    try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=30000")
-        db.execute("PRAGMA synchronous=NORMAL")
-    except Exception:
-        pass
-    db.row_factory = sqlite3.Row
-    return db
+class HybridRow(dict):
+    """Mapping row with both column-name and integer indexing."""
+    def __init__(self, names, values):
+        super().__init__(zip(names, values))
+        self._values = tuple(values)
+    def __getitem__(self, key):
+        if isinstance(key, int): return self._values[key]
+        return super().__getitem__(key)
+
+def hybrid_row(cursor):
+    names = [column.name for column in cursor.description]
+    return lambda values: HybridRow(names, values)
+
+class PostgresConnection:
+    """Small compatibility layer for existing handlers, backed only by PostgreSQL."""
+    def __init__(self):
+        self.conn = psycopg.connect(DATABASE_URL, row_factory=hybrid_row, connect_timeout=10, sslmode="require", application_name="cape-oreo-investing")
+        self._last_changes = 0
+    def execute(self, sql, params=()):
+        statement = sql.strip()
+        if statement.upper() == "BEGIN IMMEDIATE":
+            # psycopg opens a transaction automatically on the next statement.
+            # The following SELECT ... FOR UPDATE provides the required row lock.
+            return self.conn.cursor()
+        statement = statement.replace("?", "%s")
+        cursor = self.conn.cursor()
+        cursor.execute(statement, params or ())
+        self._last_changes = max(cursor.rowcount, 0)
+        return cursor
+    def executescript(self, sql):
+        cursor = self.conn.cursor()
+        cursor.execute(sql, prepare=False)
+        return cursor
+    @property
+    def total_changes(self): return self._last_changes
+    def commit(self): self.conn.commit()
+    def rollback(self): self.conn.rollback()
+    def close(self): self.conn.close()
+
+def get_db(): return PostgresConnection()
 
 def init_db():
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     db = get_db()
     db.executescript("""
     CREATE TABLE IF NOT EXISTS users (
@@ -275,7 +296,7 @@ def init_db():
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
     ):
-        _existing_cols = {r[1] for r in db.execute(f"PRAGMA table_info({_table})").fetchall()}
+        _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
     db.commit()
@@ -571,7 +592,7 @@ def _mirror_collection_to_canonical(coll, val, idem_key=""):
             if not name or not re.match(r"\S+@\S+\.\S+", email) or not msg:
                 return (False, "Contact needs name, valid email and message")
             db = get_db()
-            ex = db.execute("SELECT id FROM contact_tickets WHERE email=? AND message=? AND created_at >= datetime('now','-2 minutes')", (email, msg)).fetchone()
+            ex = db.execute("SELECT id FROM contact_tickets WHERE email=? AND message=? AND created_at >= ?", (email, msg, (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat())).fetchone()
             if ex:
                 db.close()
                 return (True, "")
@@ -695,8 +716,19 @@ class H(BaseHTTPRequestHandler):
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
                     "payout_records": "manual_owner_attestation_only"})
             if path == "/api/health" and method == "GET":
-                # v12: health is public. Never expose user counts or pending-withdrawal counts here.
-                return self._json(200, {"ok": True, "status": "ok", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
+                # Public health response: verify PostgreSQL without exposing customer data.
+                _health_db = None
+                try:
+                    _health_db = get_db()
+                    _health_db.execute("SELECT 1").fetchone()
+                    _health_db.close()
+                except Exception:
+                    try:
+                        if _health_db: _health_db.close()
+                    except Exception:
+                        pass
+                    return self._json(503, {"ok": False, "status": "database_unavailable"})
+                return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
                 _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
@@ -954,7 +986,7 @@ class H(BaseHTTPRequestHandler):
                 _new = str(body.get("newPasscode", "") or body.get("new_passcode", "") or "").strip()
                 if len(_new) < 6: return self._json(400, {"error": "New passcode must be at least 6 characters"})
                 _h = hashlib.sha256(_new.encode()).hexdigest()
-                db = get_db(); db.execute("INSERT OR REPLACE INTO owner_settings (key, value, updated_at) VALUES (?,?,?)", ("owner_hash", _h, now_iso())); db.commit(); db.close()
+                db = get_db(); db.execute("INSERT INTO owner_settings (key, value, updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("owner_hash", _h, now_iso())); db.commit(); db.close()
                 self._audit("owner", "passcode_change", "", "Owner passcode changed", self._ip())
                 return self._json(200, {"ok": True, "message": "Passcode changed. Use the new passcode from now on."})
             # ---- v12: Deposit recheck (re-run Tronscan for a Pending deposit) ----
@@ -966,7 +998,7 @@ class H(BaseHTTPRequestHandler):
                 _did = str(body.get("deposit_id", "") or body.get("id", "") or "")
                 _tx = str(body.get("tx_hash", "") or body.get("txHash", "") or "")
                 db = get_db()
-                if _did: _row = db.execute("SELECT * FROM deposits WHERE id=?", (_did,)).fetchone()
+                if _did: _row = db.execute("SELECT * FROM deposits WHERE id=? FOR UPDATE", (_did,)).fetchone()
                 elif _tx: _row = db.execute("SELECT * FROM deposits WHERE tx_hash=?", (_tx,)).fetchone()
                 else: _row = None
                 db.close()
@@ -1047,7 +1079,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db()
                 try:
                     db.execute("BEGIN IMMEDIATE")
-                    _row = db.execute("SELECT * FROM deposits WHERE id=?", (_did,)).fetchone()
+                    _row = db.execute("SELECT * FROM deposits WHERE id=? FOR UPDATE", (_did,)).fetchone()
                     if not _row:
                         db.rollback(); db.close(); return self._json(404, {"error": "Deposit not found"})
                     if _row["status"] == "Credited":
@@ -1073,7 +1105,7 @@ class H(BaseHTTPRequestHandler):
                         db.rollback(); db.close(); return self._json(409, {"error": "Deposit status changed. Reload and review again."})
                     add_ledger(_row["email"], "deposit", float(_row["amount"]), f"Deposit {_row['currency']} {_row['network']} - owner verified", tx_hash=_row["tx_hash"], created_by="owner_verified_deposit", db=db)
                     db.commit()
-                except sqlite3.Error:
+                except Exception:
                     db.rollback(); db.close()
                     return self._json(500, {"error": "Deposit could not be credited. No ledger update was committed."})
                 db.close()
@@ -1312,7 +1344,7 @@ class H(BaseHTTPRequestHandler):
                 if not _ok: return self._json(401, _err)
                 _t = str(body.get("type","")); _ver = str(body.get("version","")); _ti = str(body.get("title","")); _co = str(body.get("content","")); _ed = str(body.get("effective_date","") or now_iso()[:10])
                 if _t not in ("terms","privacy","risk") or not _ver or not _co: return self._json(400, {"error": "type terms/privacy/risk, version and content required"})
-                db = get_db(); db.execute("INSERT OR REPLACE INTO legal_versions (type,version,title,content,effective_date,created_at) VALUES (?,?,?,?,?,?)", (_t, _ver, _ti, _co, _ed, now_iso())); db.commit(); db.close()
+                db = get_db(); db.execute("INSERT INTO legal_versions (type,version,title,content,effective_date,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT (type) DO UPDATE SET version=EXCLUDED.version, title=EXCLUDED.title, content=EXCLUDED.content, effective_date=EXCLUDED.effective_date, created_at=EXCLUDED.created_at", (_t, _ver, _ti, _co, _ed, now_iso())); db.commit(); db.close()
                 self._audit("owner", "legal_update", _t, f"Legal {_t} v{_ver}", self._ip())
                 return self._json(200, {"ok": True, "type": _t, "version": _ver})
             # ---- UPGRADE 13+19: Secret rotation + security ----
@@ -1790,7 +1822,7 @@ class H(BaseHTTPRequestHandler):
         # Always return ok to avoid leaking which emails exist
         if exists:
             token = secrets.token_urlsafe(32); exp = time.time()+3600
-            db = get_db(); db.execute("INSERT OR REPLACE INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso())); db.commit(); db.close()
+            db = get_db(); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?) ON CONFLICT (token) DO UPDATE SET email=EXCLUDED.email, expires_at=EXCLUDED.expires_at, created_at=EXCLUDED.created_at", (email, token, exp, now_iso())); db.commit(); db.close()
             link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html?token={urllib.parse.quote(token)}"
             send_email(email, "Reset your Cape Oreo password", f"Reset link (expires in 1 hour): {link}\n\nIf you did not request this, ignore this email.")
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
@@ -1831,7 +1863,7 @@ class H(BaseHTTPRequestHandler):
             did = "dep-" + secrets.token_hex(8)
             db.execute("INSERT INTO deposits (id,email,amount,currency,network,tx_hash,expected_wallet,status,created_at,credited_at,verified_by_owner) VALUES (?,?,?,?,?,?,?,?,?,?,0)", (did, email, amount, currency, network, tx, expected, "Pending", now_iso(), None))
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close()
             return self._json(409, {"error": "Deposit could not be reserved. Check the transaction hash and try again."})
         db.close()
@@ -1855,15 +1887,16 @@ class H(BaseHTTPRequestHandler):
         if amount <= 0 or not wallet: return self._json(400, {"error": "Amount and wallet address required"})
         db = get_db(); wid = "wd-" + secrets.token_hex(8)
         try:
-            # Serialize balance check and reservation in one SQLite write transaction.
+            # Serialize balance checks with a PostgreSQL row lock on the account.
             db.execute("BEGIN IMMEDIATE")
+            db.execute("SELECT id FROM users WHERE email=? FOR UPDATE", (email,)).fetchone()
             bal = compute_balances(email, db=db)
             if amount > bal["available"]:
                 db.rollback(); db.close()
                 return self._json(400, {"error": f"Insufficient available balance. Available: {bal['available']:.2f}"})
             db.execute("INSERT INTO withdrawals (id,email,amount,currency,wallet_address,network,status,created_at,verified_by_owner) VALUES (?,?,?,?,?,?,?,?,0)", (wid, email, amount, currency, wallet, network, "Pending", now_iso()))
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close()
             return self._json(409, {"error": "Withdrawal could not be reserved. Refresh your balance and try again."})
         db.close()
@@ -1912,13 +1945,13 @@ class H(BaseHTTPRequestHandler):
         try:
             # Atomic state change and ledger debit: never mark Paid without recording the debit.
             db.execute("BEGIN IMMEDIATE")
-            _current = db.execute("SELECT * FROM withdrawals WHERE id=?", (wid,)).fetchone()
+            _current = db.execute("SELECT * FROM withdrawals WHERE id=? FOR UPDATE", (wid,)).fetchone()
             if not _current or _current["status"] != "Pending":
                 db.rollback(); db.close(); return self._json(409, {"error": "Withdrawal is no longer pending. Reload and review again."})
             db.execute("UPDATE withdrawals SET status='Paid', payout_hash=?, decided_at=?, verification_note=?, verified_by_owner=1 WHERE id=? AND status='Pending'", (payout_hash, now_iso(), verification_note, wid))
             add_ledger(row["email"], "withdrawal", -abs(float(row["amount"])), f"Withdrawal {row['currency']} to {row['wallet_address']} - owner manually verified", tx_hash=payout_hash, created_by="owner_verified_withdrawal", db=db)
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close(); return self._json(500, {"error": "Payout state and ledger could not be committed together."})
         db.close()
         _set_collection_status("cape-oreo-withdrawals", [wid, str(row["id"]), payout_hash], {"status": "Paid", "payout_hash": payout_hash, "verified_by_owner": True})
@@ -1963,7 +1996,7 @@ class H(BaseHTTPRequestHandler):
             data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=12))
             # Persist last good data for restart + stale fallback
             try:
-                db2 = get_db(); db2.execute("INSERT OR REPLACE INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?)", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
+                db2 = get_db(); db2.execute("INSERT INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?) ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
             except: pass
             return self._json(200, data if isinstance(data, (dict, list)) else {"data": data})
         except Exception as e:
@@ -1983,7 +2016,7 @@ if __name__ == "__main__":
     # withdrawal ledger entries (negative amounts) in deposits/total. The old override here
     # subtracted them a second time, so 1000 deposit - 600 withdrawal showed as -200 total.
     # Single source of truth: compute_balances() only.
-    print(f"Cape Oreo backend listening on {PORT} - DB {DB_PATH} - owner_configured={bool(owner_hash())}")
+    print(f"Cape Oreo backend listening on {PORT} - PostgreSQL - owner_configured={bool(owner_hash())}")
     # Production load: many users/devices connect at once (dashboard sync
     # every 60s, owner portal, registrations). The stdlib default listen
     # backlog is 5, which drops simultaneous connections with "connection
