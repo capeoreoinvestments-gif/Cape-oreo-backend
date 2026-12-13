@@ -1755,7 +1755,7 @@ class H(BaseHTTPRequestHandler):
         if rate_limited(ip, "resend_verification", 5, 3600):
             return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         email = str(body.get("email", "")).lower().strip()
-        if not re.match(r"\\S+@\\S+\\.\\S+", email):
+        if not re.match(r"\S+@\S+\.\S+", email):
             return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         db = get_db()
         row = db.execute("SELECT name, email_verified FROM users WHERE email=?", (email,)).fetchone()
@@ -1769,7 +1769,7 @@ class H(BaseHTTPRequestHandler):
         db.commit()
         db.close()
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
-        sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\\n\\nVerify your account: {link}\\n\\nThis link expires in 24 hours. If you did not request this, ignore this email.")
+        sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.")
         if not sent.get("email_sent"):
             return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
         return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link has been sent."})
