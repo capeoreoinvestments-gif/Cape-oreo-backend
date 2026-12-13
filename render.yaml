@@ -1,15 +1,43 @@
+# Standalone backend-only Render Blueprint (app.py is at repository root).
 services:
   - type: web
     name: cape-oreo-backend-3
-    env: python
+    runtime: python
+    region: frankfurt
+    plan: 0.5c-512mb
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+    startCommand: python app.py
+    healthCheckPath: /api/health
+    disk:
+      name: cape-oreo-data
+      mountPath: /data
+      sizeGB: 1
     envVars:
+      - key: JWT_SECRET
+        sync: false
       - key: OWNER_PASSCODE
         sync: false
-      - key: FRONTEND_URL
-        value: https://1investor.capeoreoinvestments.workers.dev
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
       - key: CORS_ORIGINS
+        value: https://1investor.capeoreoinvestments.workers.dev
+      - key: FRONTEND_URL
         value: https://1investor.capeoreoinvestments.workers.dev
       - key: SUPPORT_EMAIL
         value: capeoreoinvestments@gmail.com
+      - key: AUTO_APPROVE
+        value: "false"
+      - key: REQUIRE_OWNER_APPROVAL
+        value: "true"
+      - key: ENABLE_DEPOSITS
+        value: "false"
+      - key: ENABLE_WITHDRAWALS
+        value: "false"
