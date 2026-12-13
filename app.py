@@ -826,7 +826,14 @@ class H(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     return self._json(503, {"ok": False, "status": "database_unavailable"})
-                return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
+                            _email_provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
+                _email_configured = (
+                    bool(os.environ.get("GMAIL_CLIENT_ID") and os.environ.get("GMAIL_CLIENT_SECRET") and os.environ.get("GMAIL_REFRESH_TOKEN"))
+                    if _email_provider == "gmail_api"
+                    else bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_USER") and os.environ.get("SMTP_PASS"))
+                    if _email_provider == "smtp" else False
+                )
+                return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "email_provider": _email_provider, "email_configured": _email_configured, "smtp_configured": bool(os.environ.get("SMTP_HOST")) if _email_provider == "smtp" else False, "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
                 _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
@@ -947,8 +954,9 @@ class H(BaseHTTPRequestHandler):
                 if not _ok: return self._json(401, _err)
                 _to = str(body.get("to","") or SUPPORT_EMAIL or "").strip()
                 if not _to: return self._json(400, {"error": "to or SUPPORT_EMAIL required"})
-                _res = send_email(_to, "Cape Oreo SMTP test", "SMTP is working. This is a test email from Cape Oreo Investing backend.")
-                return self._json(200, {"ok": True, "email_sent": bool(_res.get("email_sent")), "detail": _res})
+                _provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
+                _res = send_email(_to, "Cape Oreo email delivery test", f"Email provider test successful via {_provider} if this message reaches you.")
+                return self._json(200 if _res.get("email_sent") else 502, {"ok": bool(_res.get("email_sent")), "email_sent": bool(_res.get("email_sent")), "provider": _res.get("provider", _provider), "detail": _res})
             # Fix 2: Owner wallets list (same as public, owner-gated)
             if path == "/api/wallets" and method == "GET":
                 _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
@@ -1141,14 +1149,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
             # ---- UPGRADE 2: Resend verification ----
             if path == "/api/auth/resend-verification" and method == "POST":
-                _em = str(body.get("email","")).lower().strip()
-                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
-                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
-                if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
-                if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
-                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
-                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
-                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
+                return self._resend_verification(body)
             # ---- UPGRADE 13: CAPTCHA ----
             if path == "/api/captcha" and method == "GET":
                 return self._json(200, {"ok": True, **self._captcha_new()})
