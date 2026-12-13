@@ -30,7 +30,7 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, urllib.request, urllib.parse, urllib.error
 import psycopg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
@@ -423,15 +423,105 @@ def add_ledger(email, typ, amount, note="", tx_hash="", created_by="system", db=
         db.commit(); db.close()
     return lid
 
-# --- Email: SMTP only. Never write password-reset or verification URLs to disk. ---
+# --- Email: Gmail API over HTTPS by default; SMTP is an explicit fallback only. ---
+def _google_oauth_access_token():
+    client_id = os.environ.get("GMAIL_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("GMAIL_CLIENT_SECRET", "").strip()
+    refresh_token = os.environ.get("GMAIL_REFRESH_TOKEN", "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None, {
+            "email_sent": False,
+            "provider": "gmail_api",
+            "reason": "Gmail API is not fully configured. Set GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN in Render."
+        }
+
+    form = urllib.parse.urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=form,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        access_token = payload.get("access_token")
+        if not access_token:
+            return None, {"email_sent": False, "provider": "gmail_api", "reason": "Google token response did not contain an access token."}
+        return access_token, None
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace"))
+            err = detail.get("error_description") or detail.get("error") or "Google rejected the refresh-token request."
+        except Exception:
+            err = "Google rejected the refresh-token request."
+        return None, {"email_sent": False, "provider": "gmail_api", "reason": f"Google OAuth token exchange failed (HTTP {e.code}): {str(err)[:300]}"}
+    except Exception as e:
+        return None, {"email_sent": False, "provider": "gmail_api", "reason": f"Could not reach Google OAuth over HTTPS: {type(e).__name__}: {str(e)[:250]}"}
+
+
+def _send_via_gmail_api(to, subject, body):
+    sender = (os.environ.get("GMAIL_SENDER", "") or os.environ.get("SMTP_USER", "")).strip()
+    if not sender:
+        return {"email_sent": False, "provider": "gmail_api", "reason": "Set GMAIL_SENDER to the Gmail address that authorized the OAuth client."}
+    access_token, token_error = _google_oauth_access_token()
+    if token_error:
+        return token_error
+    try:
+        from email.utils import formataddr
+        msg = EmailMessage()
+        display_name = os.environ.get("FROM_NAME", "Cape Oreo Investing").strip()
+        msg["From"] = formataddr((display_name, sender)) if display_name else sender
+        msg["To"] = to
+        msg["Subject"] = subject
+        msg.set_content(body)
+        raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
+        payload = json.dumps({"raw": raw_message}).encode("utf-8")
+        request = urllib.request.Request(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            data=payload,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        return {
+            "email_sent": True,
+            "provider": "gmail_api",
+            "provider_message_id": result.get("id", ""),
+            "provider_thread_id": result.get("threadId", ""),
+            "detail": "Gmail API accepted the message for sending. Inbox delivery is not independently confirmed."
+        }
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace"))
+            error = detail.get("error", {})
+            reason = error.get("message") if isinstance(error, dict) else str(error)
+            status = error.get("status") if isinstance(error, dict) else ""
+            reason = reason or "Gmail API rejected the message."
+        except Exception:
+            reason, status = "Gmail API rejected the message.", ""
+        return {"email_sent": False, "provider": "gmail_api", "reason": f"Gmail API send failed (HTTP {e.code}{', ' + status if status else ''}): {str(reason)[:300]}"}
+    except Exception as e:
+        return {"email_sent": False, "provider": "gmail_api", "reason": f"Gmail API request failed: {type(e).__name__}: {str(e)[:250]}"}
+
+
 def send_email(to, subject, body):
+    provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
+    if provider == "gmail_api":
+        return _send_via_gmail_api(to, subject, body)
+    if provider != "smtp":
+        return {"email_sent": False, "provider": provider, "reason": "Unsupported EMAIL_PROVIDER. Use gmail_api or smtp."}
+
     host = os.environ.get("SMTP_HOST", "")
     if not host:
-        return {"email_sent": False, "reason": "SMTP is not configured. No email was sent. Configure SMTP_HOST, SMTP_USER, SMTP_PASS and SMTP_FROM on Render."}
+        return {"email_sent": False, "provider": "smtp", "reason": "SMTP is not configured."}
     try:
-        # From must be the authenticated SMTP account (or SMTP_FROM if explicitly set).
-        # Gmail and most providers REJECT mail whose From does not match the login,
-        # which was silently dropping verification emails.
         smtp_user = os.environ.get("SMTP_USER", "")
         from_addr = os.environ.get("SMTP_FROM", "") or smtp_user or SUPPORT_EMAIL
         msg = EmailMessage(); msg["From"] = from_addr; msg["To"] = to; msg["Subject"] = subject
@@ -439,10 +529,7 @@ def send_email(to, subject, body):
         port = int(os.environ.get("SMTP_PORT", "587") or "587")
         use_ssl = os.environ.get("SMTP_USE_SSL", "").lower() in ("1", "true", "yes") or port == 465
         use_tls = os.environ.get("SMTP_USE_TLS", "").lower() not in ("0", "false", "no")
-        # 15s timeout: a hanging SMTP server previously blocked registration for
-        # minutes ("still loading"). Registration must never wait on email.
         if use_ssl:
-            # Port 465 speaks TLS immediately - plain SMTP + STARTTLS fails here.
             with smtplib.SMTP_SSL(host, port, timeout=15) as s:
                 s.ehlo()
                 if smtp_user:
@@ -452,16 +539,14 @@ def send_email(to, subject, body):
             with smtplib.SMTP(host, port, timeout=15) as s:
                 s.ehlo()
                 if use_tls:
-                    # Gmail submission on port 587 requires STARTTLS. Never
-                    # continue with credentials over a plaintext connection.
                     s.starttls()
                     s.ehlo()
                 if smtp_user:
                     s.login(smtp_user, os.environ.get("SMTP_PASS", ""))
                 s.send_message(msg)
-        return {"email_sent": True}
+        return {"email_sent": True, "provider": "smtp"}
     except Exception as e:
-        return {"email_sent": False, "reason": str(e)}
+        return {"email_sent": False, "provider": "smtp", "reason": f"{type(e).__name__}: {str(e)[:250]}"}
 
 def fetch_json(url, timeout=12, headers=None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "CapeOreo/1.0"})
