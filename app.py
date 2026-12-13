@@ -915,6 +915,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "ticket_id": tid, "email_sent": bool(mail_result.get("email_sent"))})
             # ---- v12: Bank deposit config (owner sets it, public reads it) ----
             if path == "/api/bank" and method == "GET":
+                if not ENABLE_DEPOSITS:
+                    return self._json(200, {"ok": True, "bank": {"enabled": False, "note": "Deposits are currently disabled. Do not send funds."}})
                 db = get_db(); _row = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-bank-config' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
                 _cfg = {}
                 if _row:
@@ -1116,14 +1118,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/kyc/review" and method == "POST":
                 _ok, _err = self._require_owner(body)
                 if not _ok: return self._json(401, _err)
-                _kid = str(body.get("kyc_id","") or body.get("id","")); _act = str(body.get("action","approve")).lower(); _reason = str(body.get("reason",""))
-                if not _kid or _act not in ("approve","reject"): return self._json(400, {"error": "kyc_id and action approve/reject required"})
-                db = get_db(); _row = db.execute("SELECT * FROM kyc_submissions WHERE id=?", (_kid,)).fetchone(); db.close()
-                if not _row: return self._json(404, {"error": "KYC not found"})
-                _st2 = "Approved" if _act == "approve" else "Rejected"
-                db = get_db(); db.execute("UPDATE kyc_submissions SET status=?, decided_at=?, decided_by='owner', reason=? WHERE id=?", (_st2, now_iso(), _reason, _kid)); db.commit(); db.close()
-                self._audit("owner", "kyc_review", _row["email"], f"KYC {_kid} {_st2}", self._ip())
-                return self._json(200, {"ok": True, "status": _st2})
+                return self._json(503, {"ok": False, "error": "KYC review is read-only until a provider-backed verification decision and secure evidence flow are integrated. No identity record was changed."})
             # ---- UPGRADE 6+17: Referral ----
             if path == "/api/referral/my" and method == "GET":
                 _em = self._auth_email()
@@ -1847,8 +1842,6 @@ class H(BaseHTTPRequestHandler):
         return self._json(201, {"ok": True, "withdrawal_id": wid, "status": "Pending"})
 
     def _withdraw_approve(self, body):
-        if not ENABLE_WITHDRAWALS:
-            return self._json(503, {"error": "Withdrawal approval is disabled until a supported payout and settlement workflow is enabled."})
         ok, err = self._require_owner(body)
         if not ok: return self._json(401, err)
         wid = str(body.get("withdrawal_id", "") or body.get("id", ""))
@@ -1861,7 +1854,11 @@ class H(BaseHTTPRequestHandler):
             db.execute("UPDATE withdrawals SET status='Rejected', reason=?, decided_at=? WHERE id=?", (str(body.get("reason", "")), now_iso(), wid)); db.commit(); db.close()
             _set_collection_status("cape-oreo-withdrawals", [wid, str(row["id"])], {"status": "Rejected"})
             _set_collection_status("cape-oreo-transactions", [wid, str(row["id"])], {"status": "Rejected"})
+            self._audit("owner", "withdrawal_reject", row["email"], f"Withdrawal {wid} rejected/cancelled by owner", self._ip())
             return self._json(200, {"ok": True, "status": "Rejected"})
+        if not ENABLE_WITHDRAWALS:
+            db.close()
+            return self._json(503, {"error": "Withdrawal payout approval is disabled until a supported payout and settlement workflow is enabled. Pending requests may be rejected/cancelled."})
         if not payout_hash or len(payout_hash) < 20:
             db.close(); return self._json(400, {"error": "Paste the transaction hash after payout, then manually check the explorer. This server does not independently verify blockchain settlement."})
         if body.get("verified_by_owner") is not True:
