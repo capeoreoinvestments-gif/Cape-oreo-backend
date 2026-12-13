@@ -851,6 +851,7 @@ class H(BaseHTTPRequestHandler):
                 if not email: return self._json(401, {"error": "Login required"})
                 db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
                 if not row: return self._json(404, {"error": "User not found"})
+                if not bool(row["email_verified"]): return self._json(403, {"error": "Email verification required. Verify your email before accessing your account.", "code": "EMAIL_NOT_VERIFIED"})
                 return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
             # Settings / wallets - owner only, no bypass
             # Owner verify - Editor unlock
