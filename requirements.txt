@@ -1,2 +1,2 @@
-# Cape Oreo backend - Python standard library only. No third-party packages.
-# Render will skip installing anything. Keep this file so Render detects Python.
+# PostgreSQL driver for the Render backend.
+psycopg[binary]==3.2.9
