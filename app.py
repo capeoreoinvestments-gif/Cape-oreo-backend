@@ -171,10 +171,17 @@ def hybrid_row(cursor):
     names = [column.name for column in cursor.description]
     return lambda values: HybridRow(names, values)
 
+def _postgres_conninfo():
+    # Accept libpq keyword strings copied from database dashboards that use
+    # "database="; libpq/psycopg names this option "dbname=".
+    if "://" not in DATABASE_URL:
+        return re.sub(r"(?i)(?<!\\S)database=", "dbname=", DATABASE_URL)
+    return DATABASE_URL
+
 class PostgresConnection:
     """Small compatibility layer for existing handlers, backed only by PostgreSQL."""
     def __init__(self):
-        self.conn = psycopg.connect(DATABASE_URL, row_factory=hybrid_row, connect_timeout=10, sslmode="require", application_name="cape-oreo-investing")
+        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode="require", application_name="cape-oreo-investing")
         self._last_changes = 0
     def execute(self, sql, params=()):
         statement = sql.strip()
