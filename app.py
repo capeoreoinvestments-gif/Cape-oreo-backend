@@ -168,7 +168,13 @@ class HybridRow(dict):
         return super().__getitem__(key)
 
 def hybrid_row(cursor):
-    names = [column.name for column in cursor.description]
+    # Multi-statement schema scripts can complete without a result set.
+    # psycopg then exposes cursor.description as None; preserve normal row
+    # mapping for SELECTs while allowing DDL statements to return no rows.
+    description = cursor.description
+    if description is None:
+        return lambda values: values
+    names = [column.name for column in description]
     return lambda values: HybridRow(names, values)
 
 def _postgres_conninfo():
