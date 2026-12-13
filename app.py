@@ -1923,7 +1923,26 @@ class H(BaseHTTPRequestHandler):
             token = secrets.token_urlsafe(32); exp = time.time()+3600
             db = get_db(); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?) ON CONFLICT (token) DO UPDATE SET email=EXCLUDED.email, expires_at=EXCLUDED.expires_at, created_at=EXCLUDED.created_at", (email, token, exp, now_iso())); db.commit(); db.close()
             link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html?token={urllib.parse.quote(token)}"
-            send_email(email, "Reset your Cape Oreo password", f"Reset link (expires in 1 hour): {link}\n\nIf you did not request this, ignore this email.")
+            mail_result = send_email(
+                email,
+                "Reset your Cape Oreo password",
+                f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message."
+            )
+            # Never log reset links, tokens, recipient addresses, or OAuth credentials.
+            if not mail_result.get("email_sent"):
+                print("[email] password_reset_send_failed provider=%s reason=%s" % (
+                    mail_result.get("provider", "unknown"),
+                    str(mail_result.get("reason", "unspecified"))[:400]
+                ), flush=True)
+                db = get_db()
+                db.execute("DELETE FROM password_resets WHERE token=?", (token,))
+                db.commit()
+                db.close()
+            else:
+                print("[email] password_reset_accepted provider=%s message_id_present=%s" % (
+                    mail_result.get("provider", "unknown"),
+                    bool(mail_result.get("provider_message_id"))
+                ), flush=True)
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
 
     def _reset(self, body):
