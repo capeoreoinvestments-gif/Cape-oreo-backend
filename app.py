@@ -826,7 +826,7 @@ class H(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     return self._json(503, {"ok": False, "status": "database_unavailable"})
-                            _email_provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
+                _email_provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
                 _email_configured = (
                     bool(os.environ.get("GMAIL_CLIENT_ID") and os.environ.get("GMAIL_CLIENT_SECRET") and os.environ.get("GMAIL_REFRESH_TOKEN"))
                     if _email_provider == "gmail_api"
