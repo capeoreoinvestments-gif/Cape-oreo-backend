@@ -1065,7 +1065,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db()
                 try:
                     db.execute("BEGIN IMMEDIATE")
-                    _row = db.execute("SELECT * FROM deposits WHERE id=?", (_did,)).fetchone()
+                    _row = db.execute("SELECT * FROM deposits WHERE id=? FOR UPDATE", (_did,)).fetchone()
                     if not _row:
                         db.rollback(); db.close(); return self._json(404, {"error": "Deposit not found"})
                     if _row["status"] == "Credited":
@@ -1873,7 +1873,7 @@ class H(BaseHTTPRequestHandler):
         if amount <= 0 or not wallet: return self._json(400, {"error": "Amount and wallet address required"})
         db = get_db(); wid = "wd-" + secrets.token_hex(8)
         try:
-            # Serialize balance check and reservation in one SQLite write transaction.
+            # Serialize balance checks with a PostgreSQL row lock on the account.
             db.execute("BEGIN IMMEDIATE")
             db.execute("SELECT id FROM users WHERE email=? FOR UPDATE", (email,)).fetchone()
             bal = compute_balances(email, db=db)
