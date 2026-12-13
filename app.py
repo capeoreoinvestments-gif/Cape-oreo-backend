@@ -1849,7 +1849,7 @@ class H(BaseHTTPRequestHandler):
             did = "dep-" + secrets.token_hex(8)
             db.execute("INSERT INTO deposits (id,email,amount,currency,network,tx_hash,expected_wallet,status,created_at,credited_at,verified_by_owner) VALUES (?,?,?,?,?,?,?,?,?,?,0)", (did, email, amount, currency, network, tx, expected, "Pending", now_iso(), None))
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close()
             return self._json(409, {"error": "Deposit could not be reserved. Check the transaction hash and try again."})
         db.close()
@@ -1882,7 +1882,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(400, {"error": f"Insufficient available balance. Available: {bal['available']:.2f}"})
             db.execute("INSERT INTO withdrawals (id,email,amount,currency,wallet_address,network,status,created_at,verified_by_owner) VALUES (?,?,?,?,?,?,?,?,0)", (wid, email, amount, currency, wallet, network, "Pending", now_iso()))
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close()
             return self._json(409, {"error": "Withdrawal could not be reserved. Refresh your balance and try again."})
         db.close()
@@ -1937,7 +1937,7 @@ class H(BaseHTTPRequestHandler):
             db.execute("UPDATE withdrawals SET status='Paid', payout_hash=?, decided_at=?, verification_note=?, verified_by_owner=1 WHERE id=? AND status='Pending'", (payout_hash, now_iso(), verification_note, wid))
             add_ledger(row["email"], "withdrawal", -abs(float(row["amount"])), f"Withdrawal {row['currency']} to {row['wallet_address']} - owner manually verified", tx_hash=payout_hash, created_by="owner_verified_withdrawal", db=db)
             db.commit()
-        except sqlite3.Error:
+        except Exception:
             db.rollback(); db.close(); return self._json(500, {"error": "Payout state and ledger could not be committed together."})
         db.close()
         _set_collection_status("cape-oreo-withdrawals", [wid, str(row["id"]), payout_hash], {"status": "Paid", "payout_hash": payout_hash, "verified_by_owner": True})
