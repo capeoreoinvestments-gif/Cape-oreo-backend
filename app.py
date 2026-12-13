@@ -178,7 +178,10 @@ class PostgresConnection:
         self._last_changes = 0
     def execute(self, sql, params=()):
         statement = sql.strip()
-        if statement.upper() == "BEGIN IMMEDIATE": statement = "BEGIN"
+        if statement.upper() == "BEGIN IMMEDIATE":
+            # psycopg opens a transaction automatically on the next statement.
+            # The following SELECT ... FOR UPDATE provides the required row lock.
+            return self.conn.cursor()
         statement = statement.replace("?", "%s")
         cursor = self.conn.cursor()
         cursor.execute(statement, params or ())
