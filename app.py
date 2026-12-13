@@ -418,8 +418,9 @@ def send_email(to, subject, body):
             with smtplib.SMTP(host, port, timeout=15) as s:
                 s.ehlo()
                 if use_tls:
-                    try: s.starttls()
-                    except Exception: pass
+                    # Gmail submission on port 587 requires STARTTLS. Never
+                    # continue with credentials over a plaintext connection.
+                    s.starttls()
                     s.ehlo()
                 if smtp_user:
                     s.login(smtp_user, os.environ.get("SMTP_PASS", ""))
@@ -836,6 +837,8 @@ class H(BaseHTTPRequestHandler):
                 return self._login(body)
             if path == "/api/verify-email" and method == "POST":
                 return self._verify_email(body)
+            if path == "/api/resend-verification" and method == "POST":
+                return self._resend_verification(body)
             if path == "/api/verify-email" and method == "GET":
                 # Link click: ?token=... -> verify and return JSON. Frontend /verify-email route calls this.
                 _tok = query.get("token", [""])[0] if "token" in query else ""
@@ -1744,6 +1747,32 @@ class H(BaseHTTPRequestHandler):
         if row["status"] == "Rejected": return self._json(403, {"error": "Account was not approved. Contact support."})
         token = make_token(email)
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
+
+    def _resend_verification(self, body):
+        # Generic response prevents account enumeration. Only unverified accounts
+        # receive a fresh link; old outstanding tokens are invalidated.
+        ip = self._ip()
+        if rate_limited(ip, "resend_verification", 5, 3600):
+            return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+        email = str(body.get("email", "")).lower().strip()
+        if not re.match(r"\\S+@\\S+\\.\\S+", email):
+            return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+        db = get_db()
+        row = db.execute("SELECT name, email_verified FROM users WHERE email=?", (email,)).fetchone()
+        if not row or bool(row["email_verified"]):
+            db.close()
+            return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+        token = secrets.token_urlsafe(32)
+        exp = time.time() + 24 * 3600
+        db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso()))
+        db.commit()
+        db.close()
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\\n\\nVerify your account: {link}\\n\\nThis link expires in 24 hours. If you did not request this, ignore this email.")
+        if not sent.get("email_sent"):
+            return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
+        return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link has been sent."})
 
     def _verify_email(self, body):
         token = str(body.get("token","") or body.get("token", ""))
