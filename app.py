@@ -1737,6 +1737,8 @@ class H(BaseHTTPRequestHandler):
             except Exception: pass
             return self._json(401, {"error": "Incorrect email or password"})
         self._clear_failed_logins(email)
+        if not bool(row["email_verified"]):
+            return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
         if row["status"] == "Pending": return self._json(403, {"error": "Account pending owner approval. You will be notified when approved."})
         if row["status"] == "Rejected": return self._json(403, {"error": "Account was not approved. Contact support."})
         token = make_token(email)
