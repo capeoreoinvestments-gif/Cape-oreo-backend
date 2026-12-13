@@ -713,8 +713,19 @@ class H(BaseHTTPRequestHandler):
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
                     "payout_records": "manual_owner_attestation_only"})
             if path == "/api/health" and method == "GET":
-                # v12: health is public. Never expose user counts or pending-withdrawal counts here.
-                return self._json(200, {"ok": True, "status": "ok", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
+                # Public health response: verify PostgreSQL without exposing customer data.
+                _health_db = None
+                try:
+                    _health_db = get_db()
+                    _health_db.execute("SELECT 1").fetchone()
+                    _health_db.close()
+                except Exception:
+                    try:
+                        if _health_db: _health_db.close()
+                    except Exception:
+                        pass
+                    return self._json(503, {"ok": False, "status": "database_unavailable"})
+                return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "smtp_configured": bool(os.environ.get("SMTP_HOST")), "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
                 _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
