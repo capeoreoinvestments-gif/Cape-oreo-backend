@@ -8,10 +8,6 @@ services:
     buildCommand: pip install -r requirements.txt
     startCommand: python app.py
     healthCheckPath: /api/health
-    disk:
-      name: cape-oreo-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: DATABASE_URL
         sync: false
