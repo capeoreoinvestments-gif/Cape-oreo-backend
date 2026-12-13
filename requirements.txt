@@ -1,2 +1,2 @@
 # PostgreSQL driver for the Render backend.
-psycopg[binary]==3.2.9
+psycopg[binary]==3.2.10
