@@ -1204,18 +1204,75 @@ class H(BaseHTTPRequestHandler):
                 # Rating / reviews: no verified review store exists, so do NOT fabricate 4.9 / 12,000.
                 # Frontend hides those numbers when they are null.
                 return self._json(200, {"ok": True, "total_paid": _total, "payout_count": len(_with_hash), "investors": int(_users), "rating": None, "reviews": None})
-            # ---- v12: Editor publish (writes editor-settings + version) ----
+            # Canonical owner-editor publish. Keep the public site settings and editor snapshot in sync.
             if path == "/api/editor/publish" and method == "POST":
                 _ok, _err = self._require_owner(body)
                 if not _ok: return self._json(401, _err)
                 _snap = body.get("snapshot") or body.get("settings") or {}
-                if not isinstance(_snap, dict): return self._json(400, {"error": "snapshot required"})
-                self._put_collection("cape-oreo-editor-settings", {"value": _snap, "savedAt": now_iso()})
-                self._put_collection("cape-oreo-backend-config", {"value": _snap, "savedAt": now_iso()})
+                if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
                 try:
-                    db = get_db(); _mv = db.execute("SELECT COALESCE(MAX(version),0) mv FROM editor_versions").fetchone()["mv"]; db.execute("INSERT INTO editor_versions (version, snapshot, note, created_at) VALUES (?,?,?,?)", (int(_mv)+1, json.dumps(_snap), str(body.get("note", "") or "Publish"), now_iso())); db.commit(); db.close()
-                except Exception: pass
-                return self._json(200, {"ok": True, "published": True})
+                    _db2 = get_db()
+                    _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone()
+                    _db2.close()
+                    _existing = {}
+                    _ex_id = None
+                    if _ex:
+                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
+                        except Exception: _existing = {}
+                        _ex_id = _ex["id"]
+                    _site = dict(_existing.get("site", {}) or {})
+                    _texts = dict(_existing.get("texts", {}) or {})
+                    if isinstance(_snap.get("site"), dict): _site.update(_snap["site"])
+                    if isinstance(_snap.get("texts"), dict): _texts.update(_snap["texts"])
+                    # Translate legacy Visual Editor names into the exact text keys consumed by the live homepage.
+                    _legacy_text_map = {
+                        "heroTitle": "homeHeroTitle",
+                        "heroSubtitle": "homeHeroSubtitle",
+                        "announcement": "homeHeroBadge",
+                        "heroBadge": "homeHeroBadge",
+                        "heroButton1": "homeHeroButton1",
+                        "heroButton2": "homeHeroButton2",
+                        "plansTitle": "homePlansTitle",
+                        "plansSubtitle": "homePlansSubtitle"
+                    }
+                    for _old_key, _new_key in _legacy_text_map.items():
+                        _value = _snap.get(_old_key)
+                        if _value in (None, "") and isinstance(_snap.get("texts"), dict):
+                            _value = _snap["texts"].get(_old_key)
+                        if _value not in (None, ""):
+                            _texts[_new_key] = str(_value)
+                    if _snap.get("supportEmail"):
+                        _site["supportEmail"] = str(_snap["supportEmail"])
+                        _site["contactEmail"] = str(_snap["supportEmail"])
+                    if _snap.get("contactEmail"):
+                        _site["contactEmail"] = str(_snap["contactEmail"])
+                    _merged = dict(_existing)
+                    _merged["site"] = _site
+                    _merged["texts"] = _texts
+                    for _key in ("faqItems", "editorPlans", "editorPayouts", "depositWallets", "wallets", "bankDeposit"):
+                        if _key in _snap: _merged[_key] = _snap[_key]
+                    if "depositWallets" in _snap and "wallets" not in _snap:
+                        _merged["wallets"] = _snap["depositWallets"]
+                    _merged["snapshot"] = _snap
+                    _merged["savedAt"] = now_iso()
+                    _dbv = get_db()
+                    _version = int(_dbv.execute("SELECT COALESCE(MAX(version),0) AS mv FROM editor_versions").fetchone()["mv"] or 0) + 1
+                    _dbv.execute(
+                        "INSERT INTO editor_versions (id,version,snapshot,note,created_at,created_by) VALUES (?,?,?,?,?,?)",
+                        ("ver-" + secrets.token_hex(8), _version, json.dumps(_snap), str(body.get("note", "") or "Visual Editor publish"), now_iso(), "owner")
+                    )
+                    _dbv.commit()
+                    _dbv.close()
+                    _merged["editorVersion"] = _version
+                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
+                    self._put_collection("cape-oreo-backend-config", {"value": _snap, "savedAt": now_iso()})
+                    self._audit("owner", "editor_publish", f"v{_version}", "Visual Editor publish", self._ip())
+                    return self._json(200, {"ok": True, "published": True, "version": _version, "savedAt": _merged["savedAt"]})
+                except Exception as _publish_error:
+                    try:
+                        print("editor_publish_failed:", str(_publish_error)[:240], flush=True)
+                    except Exception: pass
+                    return self._json(500, {"ok": False, "error": "editor_publish_failed"})
             # ---- UPGRADE 1: Canonical config / source of truth ----
 
             if path == "/api/config" and method == "GET":
@@ -1445,41 +1502,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); db.execute("UPDATE contact_tickets SET status=? WHERE id=?", (_st, _tid)); db.commit(); db.close()
                 self._audit("owner", "ticket_status", _tid, f"Status {_st}", self._ip())
                 return self._json(200, {"ok": True, "status": _st})
-            # ---- UPGRADE 11: Editor versions ----
-            if path == "/api/editor/publish" and method == "POST":
-                _ok, _err = self._require_owner(body)
-                if not _ok: return self._json(401, _err)
-                _snap = body.get("snapshot") or body.get("settings") or {}
-                _note = str(body.get("note","") or "Publish")
-                db = get_db(); _ver = db.execute("SELECT COALESCE(MAX(version),0) m FROM editor_versions").fetchone()["m"] + 1; db.execute("INSERT INTO editor_versions (id,version,snapshot,note,created_at,created_by) VALUES (?,?,?,?,?,?)", ("ver-" + secrets.token_hex(8), _ver, json.dumps(_snap), _note, now_iso(), "owner")); db.commit(); db.close()
-                # Fix 4: Bridge editor publish to frontend's cape-oreo-editor-settings so main site applies it on next load.
-                # Frontend merges {site, texts} with defaults, so partial updates are safe. Preserve existing settings.
-                try:
-                    _db2 = get_db(); _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _db2.close()
-                    _existing = {}
-                    _ex_id = None
-                    if _ex:
-                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
-                        except: _existing = {}
-                        _ex_id = _ex["id"]
-                    _site = dict(_existing.get("site", {}) or {}); _texts = dict(_existing.get("texts", {}) or {})
-                    # Map Owner Portal short keys -> frontend keys
-                    if isinstance(_snap, dict):
-                        if _snap.get("heroTitle"): _texts["homeHeroTitle"] = str(_snap.get("heroTitle"))
-                        if _snap.get("heroSubtitle"): _texts["homeHeroSubtitle"] = str(_snap.get("heroSubtitle"))
-                        if _snap.get("announcement"): _texts["homeHeroBadge"] = str(_snap.get("announcement"))
-                        if _snap.get("heroBadge"): _texts["homeHeroBadge"] = str(_snap.get("heroBadge"))
-                        if _snap.get("supportEmail"): _site["supportEmail"] = str(_snap.get("supportEmail")); _site["contactEmail"] = str(_snap.get("supportEmail"))
-                        if _snap.get("contactEmail"): _site["contactEmail"] = str(_snap.get("contactEmail"))
-                        # Also allow direct site/texts in snapshot (advanced JSON)
-                        if isinstance(_snap.get("site"), dict): _site.update(_snap.get("site"))
-                        if isinstance(_snap.get("texts"), dict): _texts.update(_snap.get("texts"))
-                    _merged = dict(_existing); _merged["site"] = _site; _merged["texts"] = _texts; _merged["snapshot"] = _snap; _merged["savedAt"] = now_iso(); _merged["editorVersion"] = _ver
-                    # Keep other keys (faqItems, editorPlans, editorPayouts, depositWallets, bankDeposit) from existing
-                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
-                except Exception: pass
-                self._audit("owner", "editor_publish", f"v{_ver}", _note, self._ip())
-                return self._json(200, {"ok": True, "version": _ver})
+            # Editor publish is handled by the canonical owner-editor handler above.
             if path == "/api/editor/versions" and method == "GET":
                 _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
                 _ok, _err = self._require_owner({"ownerHash": _oh})
