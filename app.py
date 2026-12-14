@@ -1273,6 +1273,89 @@ class H(BaseHTTPRequestHandler):
                         if _key in _snap: _merged[_key] = _snap[_key]
                     if "depositWallets" in _snap and "wallets" not in _snap:
                         _merged["wallets"] = _snap["depositWallets"]
+                    # Persist editor plans to the canonical plans table as well as the public snapshot.
+                    _plan_count = None
+                    if isinstance(_snap.get("editorPlans"), list):
+                        _dbp = get_db()
+                        _dbp.execute("DELETE FROM plans")
+                        for _p in _snap.get("editorPlans", []):
+                            if not isinstance(_p, dict): continue
+                            _name = str(_p.get("name", "") or "").strip()[:80]
+                            if not _name: continue
+                            try: _min = max(0, float(_p.get("min", _p.get("min_deposit", 0)) or 0))
+                            except Exception: _min = 0
+                            _roi = str(_p.get("roi", _p.get("target_return", "")) or "")[:120]
+                            _duration = str(_p.get("duration", "") or "")[:80]
+                            _dbp.execute(
+                                "INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)",
+                                ("plan-" + secrets.token_hex(4), _name, _min, _roi, _duration, now_iso())
+                            )
+                        _plan_count = int(_dbp.execute("SELECT COUNT(*) c FROM plans WHERE active=1").fetchone()["c"])
+                        _dbp.commit()
+                        _dbp.close()
+
+                    # Import editor payout rows only as historical receipts. Never mark them verified.
+                    _receipt_created = 0
+                    _receipt_updated = 0
+                    _receipt_skipped = 0
+                    _receipt_skip_reasons = {}
+                    if isinstance(_snap.get("editorPayouts"), list):
+                        _dbp = get_db()
+                        _existing_rows = _dbp.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
+                        _dbp.close()
+                        _existing_by_hash = {}
+                        for _er in _existing_rows:
+                            try:
+                                _ev = json.loads(_er["data"]); _ev = _ev.get("value", _ev)
+                                _eh = str(_ev.get("tx_hash") or _ev.get("hash") or "").strip().lower()
+                                if _eh: _existing_by_hash[_eh] = (_er["id"], _ev)
+                            except Exception: pass
+                        for _receipt in _snap.get("editorPayouts", []):
+                            if not isinstance(_receipt, dict):
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons["invalid_record"] = _receipt_skip_reasons.get("invalid_record", 0) + 1
+                                continue
+                            _tx = str(_receipt.get("tx_hash") or _receipt.get("hash") or _receipt.get("transaction_hash") or "").strip()
+                            _url = str(_receipt.get("url") or _receipt.get("receipt_url") or "").strip()
+                            try: _amount = float(_receipt.get("amount", 0) or 0)
+                            except Exception: _amount = 0
+                            _reason = ""
+                            if _amount <= 0: _reason = "invalid_amount"
+                            elif not _tx or len(_tx) < 20: _reason = "missing_or_invalid_transaction_hash"
+                            elif not _url.startswith("https://"): _reason = "missing_https_receipt_url"
+                            if _reason:
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons[_reason] = _receipt_skip_reasons.get(_reason, 0) + 1
+                                continue
+                            _key = _tx.lower()
+                            _prior = _existing_by_hash.get(_key)
+                            if _prior and _prior[1].get("verified_by_owner") is True:
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons["already_verified_record_preserved"] = _receipt_skip_reasons.get("already_verified_record_preserved", 0) + 1
+                                continue
+                            _record = dict(_prior[1]) if _prior else {}
+                            _record.update({
+                                "amount": _amount,
+                                "currency": str(_receipt.get("currency", _record.get("currency", "USDT")) or "USDT")[:12].upper(),
+                                "tx_hash": _tx,
+                                "hash": _tx,
+                                "url": _url,
+                                "status": "Historical receipt — not owner verified",
+                                "record_type": "historical_receipt",
+                                "published": True,
+                                "verified_by_owner": False
+                            })
+                            _rn = _receipt.get("receipt_number", _record.get("receipt_number"))
+                            try:
+                                if _rn not in (None, ""): _record["receipt_number"] = int(_rn)
+                            except Exception: pass
+                            if _prior:
+                                self._put_collection("cape-oreo-payouts", {"value": _record, "savedAt": now_iso()}, _prior[0])
+                                _receipt_updated += 1
+                            else:
+                                self._put_collection("cape-oreo-payouts", {"value": _record, "savedAt": now_iso()})
+                                _receipt_created += 1
+                            _existing_by_hash[_key] = (_prior[0] if _prior else "", _record)
                     _merged["snapshot"] = _snap
                     _merged["savedAt"] = now_iso()
                     _dbv = get_db()
@@ -1287,7 +1370,13 @@ class H(BaseHTTPRequestHandler):
                     self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
                     self._put_collection("cape-oreo-backend-config", {"value": _snap, "savedAt": now_iso()})
                     self._audit("owner", "editor_publish", f"v{_version}", "Visual Editor publish", self._ip())
-                    return self._json(200, {"ok": True, "published": True, "version": _version, "savedAt": _merged["savedAt"]})
+                    return self._json(200, {"ok": True, "published": True, "version": _version, "savedAt": _merged["savedAt"],
+                                             "plans_saved": _plan_count,
+                                             "historical_receipts_created": _receipt_created,
+                                             "historical_receipts_updated": _receipt_updated,
+                                             "historical_receipts_skipped": _receipt_skipped,
+                                             "historical_receipt_skip_reasons": _receipt_skip_reasons,
+                                             "verified_payouts_modified": 0})
                 except Exception as _publish_error:
                     try:
                         print("editor_publish_failed:", str(_publish_error)[:240], flush=True)
