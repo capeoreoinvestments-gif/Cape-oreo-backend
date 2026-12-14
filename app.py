@@ -71,17 +71,20 @@ def owner_hash():
 
 def _get_signing_keys():
     keys = []
-    if JWT_SECRET:
-        keys.append(JWT_SECRET)
     try:
         db = get_db()
-        rows = db.execute("SELECT secret FROM signing_keys ORDER BY created_at DESC").fetchall()
+        # After rotation, only the active database key verifies tokens.
+        # Older keys are intentionally excluded so rotation revokes old sessions.
+        rows = db.execute("SELECT secret FROM signing_keys WHERE active=1 ORDER BY created_at DESC").fetchall()
         db.close()
         for r in rows:
             if r["secret"] and r["secret"] not in keys:
                 keys.append(r["secret"])
     except Exception:
         pass
+    # Use the environment key only before the first database-backed rotation.
+    if not keys and JWT_SECRET:
+        keys.append(JWT_SECRET)
     return keys
 
 def _active_signing_key():
@@ -1464,7 +1467,7 @@ class H(BaseHTTPRequestHandler):
                 _new = secrets.token_hex(32)
                 db = get_db(); db.execute("UPDATE signing_keys SET active=0"); db.execute("INSERT INTO signing_keys (id,secret,active,created_at) VALUES (?,?,1,?)", ("key-" + secrets.token_hex(8), _new, now_iso())); db.commit(); db.close()
                 self._audit("owner", "secret_rotate", "", "Signing key rotated - old tokens remain valid until expiry", self._ip())
-                return self._json(200, {"ok": True, "message": "Signing key rotated and active immediately. New tokens use the new key. Old tokens remain valid until expiry. No Render change needed."})
+                return self._json(200, {"ok": True, "message": "Signing key rotated. Tokens signed with previous keys are no longer accepted; existing user sessions are invalidated and users must sign in again."})
             # ---- UPGRADE 18: Status + FAQ ----
             if path == "/api/status" and method == "GET":
                 # v12: health is public, so it must not leak user counts or any aggregate that reveals business size.
