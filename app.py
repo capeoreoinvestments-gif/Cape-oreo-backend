@@ -913,12 +913,32 @@ class H(BaseHTTPRequestHandler):
                 if _record_type == "historical_receipt" and (not _url.startswith("https://")):
                     return self._json(400, {"error": "A full HTTPS receipt or explorer URL is required for a historical receipt"})
                 _existing_rows = get_db()
-                _existing = _existing_rows.execute("SELECT data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
+                _existing = _existing_rows.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
                 _existing_rows.close()
                 for _er in _existing:
                     try:
                         _ev = json.loads(_er["data"]); _ev = _ev.get("value", _ev)
                         if str(_ev.get("tx_hash") or _ev.get("hash") or "").lower() == _tx.lower():
+                            # An editor re-import of an old investor receipt should publish the existing
+                            # unverified record instead of silently skipping it as a duplicate.
+                            # Never downgrade or relabel a genuinely owner-verified payout.
+                            if _record_type == "historical_receipt" and _ev.get("verified_by_owner") is not True:
+                                _pay = dict(_ev)
+                                _pay.update({
+                                    "amount": _amt,
+                                    "currency": str(body.get("currency", _pay.get("currency", "USDT")) or "USDT")[:12].upper(),
+                                    "tx_hash": _tx,
+                                    "hash": _tx,
+                                    "url": _url,
+                                    "status": "Historical receipt — not owner verified",
+                                    "record_type": "historical_receipt",
+                                    "published": body.get("published") is True,
+                                    "verified_by_owner": False
+                                })
+                                if _receipt_number is not None: _pay["receipt_number"] = _receipt_number
+                                self._put_collection("cape-oreo-payouts", {"value": _pay, "savedAt": now_iso()}, _er["id"])
+                                self._audit("owner", "historical_receipt_publish_existing", _tx, f"Published existing historical receipt {_amt} {_pay['currency']}", self._ip())
+                                return self._json(200, {"ok": True, "already_recorded": True, "receipt": _pay})
                             return self._json(409, {"error": "This payout transaction hash is already recorded"})
                     except Exception: pass
                 if _record_type == "historical_receipt":
