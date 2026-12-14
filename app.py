@@ -868,7 +868,7 @@ class H(BaseHTTPRequestHandler):
                         d = json.loads(r["data"]); v = d.get("value", d); items.append(v)
                     except Exception: pass
                 verified = [x for x in items if x.get("verified_by_owner") is True and (x.get("tx_hash") or x.get("hash"))]
-                historical = [x for x in items if x.get("record_type") == "historical_receipt" and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))]
+                historical = [x for x in items if x.get("record_type") == "historical_receipt" and x.get("verified_by_owner") is not True and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))]
                 public_items = []
                 for item in verified:
                     clean = dict(item)
@@ -962,7 +962,7 @@ class H(BaseHTTPRequestHandler):
                 for _row in _payout_rows:
                     try:
                         _entry = json.loads(_row["data"]); _entry = _entry.get("value", _entry)
-                        if not isinstance(_entry, dict) or _entry.get("record_type") != "historical_receipt" or _entry.get("published") is not True:
+                        if not isinstance(_entry, dict) or _entry.get("record_type") != "historical_receipt" or _entry.get("verified_by_owner") is True or _entry.get("published") is not True:
                             continue
                         _receipt_url = str(_entry.get("url", "") or _entry.get("receipt_url", "") or "")
                         if not _receipt_url.startswith("https://"):
