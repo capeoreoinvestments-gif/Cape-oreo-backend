@@ -2182,11 +2182,16 @@ class H(BaseHTTPRequestHandler):
             ypath = rest[len("yahoo"):]
             if not ypath.startswith("/"): ypath = "/" + ypath
             upstream = "https://query1.finance.yahoo.com" + ypath + (("?" + qs) if qs else "")
+        elif rest.startswith("binance/"):
+            # Public Binance market-data endpoint. Read-only ticker data; no account or trading API.
+            bpath = rest[len("binance"):]
+            if not bpath.startswith("/"): bpath = "/" + bpath
+            upstream = "https://api.binance.com/api/v3" + bpath + (("?" + qs) if qs else "")
         elif rest.startswith("proxy"):
             # ?url=<encoded upstream> - allowlisted hosts only
             raw = query.get("url", [""])[0]
             host = urllib.parse.urlparse(raw).hostname or ""
-            if host not in ("api.coingecko.com", "api.alternative.me", "api.frankfurter.app", "query1.finance.yahoo.com"):
+            if host not in ("api.coingecko.com", "api.alternative.me", "api.frankfurter.app", "query1.finance.yahoo.com", "api.binance.com"):
                 return self._json(400, {"error": "Proxy host not allowed"})
             upstream = raw
         elif rest.upper() in ("BTC", "BITCOIN", "ETH", "ETHEREUM", "USDT", "BNB", "SOL", "XRP", "DOGE", "ADA"):
