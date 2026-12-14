@@ -855,8 +855,10 @@ class H(BaseHTTPRequestHandler):
                         _d = json.loads(r["data"]); _v = _d.get("value", _d); _v = dict(_v); _v.setdefault("id", r["id"]); items.append(_v)
                     except Exception: pass
                 _verified = [x for x in items if x.get("verified_by_owner") is True and (x.get("tx_hash") or x.get("hash"))]
+                _receipts = [x for x in items if x.get("record_type") == "historical_receipt" and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))]
                 _total = sum(float(x.get("amount", 0) or 0) for x in _verified)
-                return self._json(200, {"ok": True, "total": _total, "count": len(_verified), "payouts": items})
+                _receipt_total = sum(float(x.get("amount", 0) or 0) for x in _receipts)
+                return self._json(200, {"ok": True, "total": _total, "count": len(_verified), "verified_total": _total, "verified_count": len(_verified), "historical_receipt_total": _receipt_total, "historical_receipt_count": len(_receipts), "payouts": items})
             # Payouts - computed from owner-verified records with hashes
             if path == "/api/payouts" and method == "GET":
                 db = get_db(); rows = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-payouts'").fetchall(); db.close()
@@ -866,6 +868,7 @@ class H(BaseHTTPRequestHandler):
                         d = json.loads(r["data"]); v = d.get("value", d); items.append(v)
                     except Exception: pass
                 verified = [x for x in items if x.get("verified_by_owner") is True and (x.get("tx_hash") or x.get("hash"))]
+                historical = [x for x in items if x.get("record_type") == "historical_receipt" and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))]
                 public_items = []
                 for item in verified:
                     clean = dict(item)
@@ -873,8 +876,17 @@ class H(BaseHTTPRequestHandler):
                     clean.pop("verification_note", None)
                     clean.pop("note", None)
                     public_items.append(clean)
+                public_receipts = []
+                for item in historical:
+                    clean = dict(item)
+                    clean.pop("email", None)
+                    clean.pop("verification_note", None)
+                    clean.pop("note", None)
+                    clean.pop("ownerHash", None)
+                    public_receipts.append(clean)
                 total = sum(float(x.get("amount", 0) or 0) for x in public_items)
-                return self._json(200, {"ok": True, "total": total, "total_paid": total, "count": len(public_items), "payout_count": len(public_items), "payouts": public_items, "methodology": "Only payout records explicitly verified by the owner are included. A transaction hash alone is not proof of amount or recipient."})
+                receipt_total = sum(float(x.get("amount", 0) or 0) for x in public_receipts)
+                return self._json(200, {"ok": True, "total": total, "total_paid": total, "count": len(public_items), "payout_count": len(public_items), "payouts": public_items, "historical_receipts": public_receipts, "historical_receipt_total": receipt_total, "historical_receipt_count": len(public_receipts), "methodology": "Verified payouts and historical receipt references are reported separately. Historical receipts are not owner-verified; explorer links do not independently establish beneficiary or payment purpose."})
             # Fix 3: Payouts creation (owner) - creates collection record read by GET /api/payouts
             if path == "/api/payouts" and method == "POST":
                 _ok, _err = self._require_owner(body)
@@ -884,9 +896,15 @@ class H(BaseHTTPRequestHandler):
                 except: _amt = 0
                 _tx = str(body.get("tx_hash","") or body.get("hash","") or "").strip()
                 _em2 = str(body.get("email","") or "").lower().strip()
+                _record_type = str(body.get("record_type", "verified_payout") or "verified_payout").strip().lower()
                 _verification_note = str(body.get("verification_note", "") or "").strip()
+                _url = str(body.get("url", "") or body.get("receipt_url", "") or "").strip()
+                if _record_type not in ("verified_payout", "historical_receipt"):
+                    return self._json(400, {"error": "Unsupported payout record type"})
                 if _amt <= 0 or not _tx: return self._json(400, {"error": "amount and tx_hash required"})
                 if len(_tx) < 20: return self._json(400, {"error": "A full transaction hash is required"})
+                if _record_type == "historical_receipt" and (not _url.startswith("https://")):
+                    return self._json(400, {"error": "A full HTTPS receipt or explorer URL is required for a historical receipt"})
                 _existing_rows = get_db()
                 _existing = _existing_rows.execute("SELECT data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
                 _existing_rows.close()
@@ -896,9 +914,14 @@ class H(BaseHTTPRequestHandler):
                         if str(_ev.get("tx_hash") or _ev.get("hash") or "").lower() == _tx.lower():
                             return self._json(409, {"error": "This payout transaction hash is already recorded"})
                     except Exception: pass
+                if _record_type == "historical_receipt":
+                    _pay = {"amount": _amt, "currency": str(body.get("currency", "USDT") or "USDT")[:12].upper(), "tx_hash": _tx, "hash": _tx, "url": _url, "status": "Historical receipt — not owner verified", "record_type": "historical_receipt", "published": body.get("published") is True, "verified_by_owner": False, "created_at": now_iso()}
+                    self._put_collection("cape-oreo-payouts", {"value": _pay, "savedAt": now_iso()}, None)
+                    self._audit("owner", "historical_receipt_create", _tx, f"Historical receipt {_amt} {_pay['currency']}", self._ip())
+                    return self._json(201, {"ok": True, "receipt": _pay})
                 if body.get("verified_by_owner") is not True or len(_verification_note) < 12:
                     return self._json(400, {"error": "Owner verification is required. Confirm the chain, asset, amount and destination, then include a verification note."})
-                _pay = {"amount": _amt, "tx_hash": _tx, "hash": _tx, "email": _em2, "note": str(body.get("note", "") or ""), "verification_note": _verification_note, "verified_by_owner": True, "created_at": now_iso()}
+                _pay = {"amount": _amt, "tx_hash": _tx, "hash": _tx, "email": _em2, "note": str(body.get("note", "") or ""), "verification_note": _verification_note, "verified_by_owner": True, "record_type": "verified_payout", "created_at": now_iso()}
                 self._put_collection("cape-oreo-payouts", {"value": _pay, "savedAt": now_iso()}, None)
                 self._audit("owner", "payout_create", _em2 or _tx, f"Payout {_amt} {_tx}", self._ip())
                 return self._json(201, {"ok": True, "payout": _pay})
@@ -917,6 +940,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/site/settings" and method == "GET":
                 db = get_db()
                 _cfg = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone()
+                _payout_rows = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-payouts' ORDER BY created_at DESC").fetchall()
                 db.close()
                 _snap = {}
                 if _cfg:
@@ -927,9 +951,23 @@ class H(BaseHTTPRequestHandler):
                 _wallets = _snap.get("depositWallets", _snap.get("wallets", []))
                 _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
                 _payouts = [p for p in (_snap.get("editorPayouts", []) if isinstance(_snap.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                _historical_receipts = []
+                for _row in _payout_rows:
+                    try:
+                        _entry = json.loads(_row["data"]); _entry = _entry.get("value", _entry)
+                        if not isinstance(_entry, dict) or _entry.get("record_type") != "historical_receipt" or _entry.get("published") is not True:
+                            continue
+                        _receipt_url = str(_entry.get("url", "") or _entry.get("receipt_url", "") or "")
+                        if not _receipt_url.startswith("https://"):
+                            continue
+                        _historical_receipts.append({"amount": _entry.get("amount", 0), "status": "Historical receipt — not owner verified", "url": _receipt_url})
+                    except Exception:
+                        pass
+                _public_payouts = [{k:v for k,v in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _payouts]
+                _public_payouts.extend(_historical_receipts)
                 _public = {"site": _site, "texts": _texts, "faqItems": _snap.get("faqItems", []) if isinstance(_snap.get("faqItems", []), list) else [],
                            "editorPlans": _snap.get("editorPlans", []) if isinstance(_snap.get("editorPlans", []), list) else [],
-                           "editorPayouts": [{k:v for k,v in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _payouts],
+                           "editorPayouts": _public_payouts,
                            "depositWallets": _wallets, "wallets": _wallets, "savedAt": _snap.get("savedAt")}
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
