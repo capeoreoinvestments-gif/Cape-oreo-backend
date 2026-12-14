@@ -1303,8 +1303,16 @@ class H(BaseHTTPRequestHandler):
                 if _st: _sql += " AND status=?"; _args.append(_st)
                 if _pl: _sql += " AND plan=?"; _args.append(_pl)
                 _sql += " ORDER BY created_at DESC LIMIT 200"
-                _rows = db.execute(_sql, _args).fetchall(); db.close()
-                return self._json(200, {"ok": True, "users": [dict(r) for r in _rows], "count": len(_rows)})
+                _rows = db.execute(_sql, _args).fetchall()
+                _user_items = []
+                for _r in _rows:
+                    _user = dict(_r)
+                    # Include the same ledger-derived balance shown to the account owner.
+                    # Reuse this connection and include pending-withdrawal reserves.
+                    _user["balances"] = compute_balances(_user["email"], db=db)
+                    _user_items.append(_user)
+                db.close()
+                return self._json(200, {"ok": True, "users": _user_items, "count": len(_user_items)})
             if path == "/api/admin/audit" and method == "GET":
                 _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
                 _ok, _err = self._require_owner({"ownerHash": _oh})
