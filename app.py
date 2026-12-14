@@ -1471,17 +1471,17 @@ class H(BaseHTTPRequestHandler):
             # ---- UPGRADE 18: Status + FAQ ----
             if path == "/api/status" and method == "GET":
                 # v12: health is public, so it must not leak user counts or any aggregate that reveals business size.
-                return self._json(200, {"ok": True, "status": "ok", "timestamp": now_iso(), "sla": "First response within 24 hours on business days. Deposits credited after on-chain confirmations. Withdrawals require owner approval with payout hash."})
+                return self._json(200, {"ok": True, "status": "ok", "timestamp": now_iso(), "sla": "Support first response within 24 hours on business days. Deposits, withdrawals and identity verification are currently disabled. Do not send funds or upload identity documents."})
             if path == "/api/faq" and method == "GET":
                 _faqs = [
-                    {"q": "How do I register?", "a": "Click Register, enter name, email and 8+ character password, accept Terms and confirm you are 18+. You will get a verification email."},
-                    {"q": "How do I deposit?", "a": "Go to Deposit, copy the wallet address for your currency, send from your wallet, then paste the transaction hash. It is credited after on-chain confirmations."},
-                    {"q": "How do I withdraw?", "a": "Go to Withdraw, enter amount and wallet address. The owner approves with an on-chain payout hash. You can track it in Withdrawals."},
-                    {"q": "What is KYC?", "a": "KYC is identity verification. Submit full name, ID type, ID number, date of birth and country in the KYC tab. The owner reviews it."},
-                    {"q": "How does referral work?", "a": "Referral codes are available for tracking, but the referral rewards programme is currently inactive. No reward percentage or payment is offered at this time."},
-                    {"q": "Are returns guaranteed?", "a": "No. No return is promised. Review the written terms and risk disclosure before making a decision. Read the Risk Disclosure before investing."},
-                    {"q": "How do I contact support?", "a": "Use the Support tab to open a ticket. You will get a ticket ID. The owner replies by email."},
-                    {"q": "What if my deposit is pending?", "a": "Wait for on-chain confirmations. If it stays pending, open a support ticket with your transaction hash."},
+                    {"q": "How do I register?", "a": "Click Register, enter your name, email and password of at least 8 characters, accept the Terms and Risk Disclosure, and confirm that you are 18 or older. A verification email will be sent. Account access may also require operator approval."},
+                    {"q": "Are deposits enabled?", "a": "No. Deposits are currently disabled. Do not send cryptocurrency or other funds to any wallet address claiming to belong to this service. Deposit requests cannot be accepted or credited."},
+                    {"q": "Are withdrawals enabled?", "a": "No. Withdrawals are currently disabled and no payout integration is connected. Do not rely on the dashboard to initiate or expect a payout. Contact Support about an existing account record."},
+                    {"q": "Is identity verification available?", "a": "No. Identity verification is currently disabled. Do not submit a passport, national ID, driver's licence, date of birth or identity documents through this website."},
+                    {"q": "How does referral work?", "a": "Referral codes can be checked, but the referral rewards programme is inactive. No reward percentage, commission or account credit is currently offered."},
+                    {"q": "Are returns guaranteed?", "a": "No. No return is promised. The website does not execute trades or manage an investment portfolio. Review the written Terms and Risk Disclosure before using the market information or account tools."},
+                    {"q": "How do I contact support?", "a": "Use the Contact form or Support tab to open a ticket. You will receive a ticket reference and can review replies through the Help & Account Hub. Email notifications depend on the support mail service."},
+                    {"q": "What if I already sent funds?", "a": "Deposits are disabled. Do not send additional funds. Contact Support about an existing transfer and share only a public transaction reference if requested. Never share private keys, recovery phrases or passwords."},
                 ]
                 _qq = (query.get("q", [""])[0] or "").lower()
                 if _qq: _faqs = [f for f in _faqs if _qq in (f["q"] + f["a"]).lower()]
