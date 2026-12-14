@@ -868,7 +868,7 @@ class H(BaseHTTPRequestHandler):
                         d = json.loads(r["data"]); v = d.get("value", d); items.append(v)
                     except Exception: pass
                 verified = [x for x in items if x.get("verified_by_owner") is True and (x.get("tx_hash") or x.get("hash"))]
-                historical = [x for x in items if x.get("record_type") == "historical_receipt" and x.get("verified_by_owner") is not True and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))]
+                historical = sorted([x for x in items if x.get("record_type") == "historical_receipt" and x.get("verified_by_owner") is not True and x.get("published") is True and (x.get("tx_hash") or x.get("hash"))], key=lambda x: int(x.get("receipt_number") or 0))
                 public_items = []
                 for item in verified:
                     clean = dict(item)
