@@ -1194,7 +1194,7 @@ class H(BaseHTTPRequestHandler):
 
             if path == "/api/config" and method == "GET":
                 db = get_db(); _pl = db.execute("SELECT name,min_deposit,target_return,duration,active FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); _lg = db.execute("SELECT type,version,title,effective_date FROM legal_versions").fetchall(); db.close()
-                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"], "min_deposit": r["min_deposit"], "target_return": r["target_return"], "duration": r["duration"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
+                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
             # ---- UPGRADE 2: Resend verification ----
             if path == "/api/auth/resend-verification" and method == "POST":
                 return self._resend_verification(body)
@@ -1321,7 +1321,7 @@ class H(BaseHTTPRequestHandler):
             # ---- UPGRADE 7: Plans ----
             if path == "/api/plans" and method == "GET":
                 db = get_db(); _rows = db.execute("SELECT name,min_deposit,target_return,duration FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); db.close()
-                return self._json(200, {"ok": True, "plans": [dict(r) for r in _rows]})
+                return self._json(200, {"ok": True, "plans": [{"name": r["name"]} for r in _rows]})
             if path == "/api/plans" and method == "POST":
                 _ok, _err = self._require_owner(body)
                 if not _ok: return self._json(401, _err)
