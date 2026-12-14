@@ -899,6 +899,13 @@ class H(BaseHTTPRequestHandler):
                 _record_type = str(body.get("record_type", "verified_payout") or "verified_payout").strip().lower()
                 _verification_note = str(body.get("verification_note", "") or "").strip()
                 _url = str(body.get("url", "") or body.get("receipt_url", "") or "").strip()
+                _receipt_number = None
+                try:
+                    if body.get("receipt_number") not in (None, ""):
+                        _receipt_number = int(body.get("receipt_number"))
+                        if _receipt_number < 1 or _receipt_number > 10000: return self._json(400, {"error": "receipt_number must be between 1 and 10000"})
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "receipt_number must be a positive whole number"})
                 if _record_type not in ("verified_payout", "historical_receipt"):
                     return self._json(400, {"error": "Unsupported payout record type"})
                 if _amt <= 0 or not _tx: return self._json(400, {"error": "amount and tx_hash required"})
@@ -916,6 +923,7 @@ class H(BaseHTTPRequestHandler):
                     except Exception: pass
                 if _record_type == "historical_receipt":
                     _pay = {"amount": _amt, "currency": str(body.get("currency", "USDT") or "USDT")[:12].upper(), "tx_hash": _tx, "hash": _tx, "url": _url, "status": "Historical receipt — not owner verified", "record_type": "historical_receipt", "published": body.get("published") is True, "verified_by_owner": False, "created_at": now_iso()}
+                    if _receipt_number is not None: _pay["receipt_number"] = _receipt_number
                     self._put_collection("cape-oreo-payouts", {"value": _pay, "savedAt": now_iso()}, None)
                     self._audit("owner", "historical_receipt_create", _tx, f"Historical receipt {_amt} {_pay['currency']}", self._ip())
                     return self._json(201, {"ok": True, "receipt": _pay})
