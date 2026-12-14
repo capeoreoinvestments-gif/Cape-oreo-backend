@@ -1317,8 +1317,11 @@ class H(BaseHTTPRequestHandler):
                 _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
                 _ok, _err = self._require_owner({"ownerHash": _oh})
                 if not _ok: return self._json(401, _err)
-                db = get_db(); _rows = db.execute("SELECT actor,action,target,detail,ip,created_at FROM audit_log ORDER BY created_at DESC LIMIT 200").fetchall(); db.close()
-                return self._json(200, {"ok": True, "audit": [dict(r) for r in _rows]})
+                db = get_db()
+                _rows = db.execute("SELECT actor,action,target,detail,ip,created_at FROM audit_log ORDER BY created_at DESC LIMIT 200").fetchall()
+                _failed = db.execute("SELECT email,ip,created_at FROM failed_logins ORDER BY created_at DESC LIMIT 50").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "audit": [dict(r) for r in _rows], "failed_logins": [dict(r) for r in _failed]})
             if path == "/api/admin/export" and method == "GET":
                 _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
                 _ok, _err = self._require_owner({"ownerHash": _oh})
