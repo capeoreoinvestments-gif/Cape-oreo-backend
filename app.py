@@ -948,6 +948,13 @@ class H(BaseHTTPRequestHandler):
                     except Exception: _snap = {}
                 _site = self._strip_secrets(_snap.get("site", {}) if isinstance(_snap.get("site", {}), dict) else {})
                 _texts = self._strip_secrets(_snap.get("texts", {}) if isinstance(_snap.get("texts", {}), dict) else {})
+                # Enforce accurate public wording: historical receipts are references, not verified payouts.
+                _texts.update({
+                    "homeTrust1Label": "Payout Receipts",
+                    "homeTrust1Value": "Historical only",
+                    "homePayoutsTitle": "Historical Payout Receipts",
+                    "homePayoutsSubtitle": "Historical receipts are published as reference records only, not as owner-verified payouts. Explorer links do not independently establish the beneficiary or payment purpose."
+                })
                 _wallets = _snap.get("depositWallets", _snap.get("wallets", []))
                 _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
                 _payouts = [p for p in (_snap.get("editorPayouts", []) if isinstance(_snap.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
