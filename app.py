@@ -957,7 +957,8 @@ class H(BaseHTTPRequestHandler):
                 })
                 _wallets = _snap.get("depositWallets", _snap.get("wallets", []))
                 _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
-                _payouts = [p for p in (_snap.get("editorPayouts", []) if isinstance(_snap.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                _verified_payouts = [p for p in (_snap.get("editorPayouts", []) if isinstance(_snap.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                _public_verified_payouts = [{k:v for k,v in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _verified_payouts]
                 _historical_receipts = []
                 for _row in _payout_rows:
                     try:
@@ -967,14 +968,31 @@ class H(BaseHTTPRequestHandler):
                         _receipt_url = str(_entry.get("url", "") or _entry.get("receipt_url", "") or "")
                         if not _receipt_url.startswith("https://"):
                             continue
-                        _historical_receipts.append({"amount": _entry.get("amount", 0), "status": "Historical receipt — not owner verified", "url": _receipt_url})
+                        _receipt = {"amount": _entry.get("amount", 0), "status": "Historical receipt — not owner verified", "url": _receipt_url}
+                        try:
+                            _receipt_number = int(_entry.get("receipt_number"))
+                            if _receipt_number > 0: _receipt["receipt_number"] = _receipt_number
+                        except Exception:
+                            pass
+                        _historical_receipts.append(_receipt)
                     except Exception:
                         pass
-                _public_payouts = [{k:v for k,v in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _payouts]
-                _public_payouts.extend(_historical_receipts)
+                _historical_receipts.sort(key=lambda item: (item.get("receipt_number") is None, item.get("receipt_number") or 0))
+                _editor_plans = []
+                for _plan in (_snap.get("editorPlans", []) if isinstance(_snap.get("editorPlans", []), list) else []):
+                    if not isinstance(_plan, dict): continue
+                    _clean_plan = {"name": str(_plan.get("name", ""))[:80]}
+                    try:
+                        if _plan.get("min") not in (None, ""): _clean_plan["min"] = max(0, float(_plan.get("min")))
+                    except Exception: pass
+                    try:
+                        if _plan.get("max") not in (None, ""): _clean_plan["max"] = max(0, float(_plan.get("max")))
+                    except Exception: pass
+                    _editor_plans.append(_clean_plan)
                 _public = {"site": _site, "texts": _texts, "faqItems": _snap.get("faqItems", []) if isinstance(_snap.get("faqItems", []), list) else [],
-                           "editorPlans": _snap.get("editorPlans", []) if isinstance(_snap.get("editorPlans", []), list) else [],
-                           "editorPayouts": _public_payouts,
+                           "editorPlans": _editor_plans,
+                           "editorPayouts": _historical_receipts,
+                           "verifiedPayouts": _public_verified_payouts,
                            "depositWallets": _wallets, "wallets": _wallets, "savedAt": _snap.get("savedAt")}
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
