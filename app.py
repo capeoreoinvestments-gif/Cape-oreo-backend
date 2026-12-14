@@ -2183,15 +2183,16 @@ class H(BaseHTTPRequestHandler):
             if not ypath.startswith("/"): ypath = "/" + ypath
             upstream = "https://query1.finance.yahoo.com" + ypath + (("?" + qs) if qs else "")
         elif rest.startswith("binance/"):
-            # Public Binance market-data endpoint. Read-only ticker data; no account or trading API.
+            # Binance's dedicated public market-data host is designed for read-only ticker requests.
+            # It avoids routing public quote reads through the general trading API host.
             bpath = rest[len("binance"):]
             if not bpath.startswith("/"): bpath = "/" + bpath
-            upstream = "https://api.binance.com/api/v3" + bpath + (("?" + qs) if qs else "")
+            upstream = "https://data-api.binance.vision/api/v3" + bpath + (("?" + qs) if qs else "")
         elif rest.startswith("proxy"):
             # ?url=<encoded upstream> - allowlisted hosts only
             raw = query.get("url", [""])[0]
             host = urllib.parse.urlparse(raw).hostname or ""
-            if host not in ("api.coingecko.com", "api.alternative.me", "api.frankfurter.app", "query1.finance.yahoo.com", "api.binance.com"):
+            if host not in ("api.coingecko.com", "api.alternative.me", "api.frankfurter.app", "query1.finance.yahoo.com", "api.binance.com", "data-api.binance.vision"):
                 return self._json(400, {"error": "Proxy host not allowed"})
             upstream = raw
         elif rest.upper() in ("BTC", "BITCOIN", "ETH", "ETHEREUM", "USDT", "BNB", "SOL", "XRP", "DOGE", "ADA"):
@@ -2200,8 +2201,15 @@ class H(BaseHTTPRequestHandler):
             upstream = "https://api.coingecko.com/api/v3/simple/price?ids=" + _cid + "&vs_currencies=usd&include_24hr_change=true"
         else:
             return self._json(404, {"error": "Unknown market endpoint"})
+        # CoinGecko's Demo API key is optional, but when supplied it avoids anonymous-tier
+        # throttling and is sent only to CoinGecko. Do not place this key in the browser.
+        _market_headers = {"User-Agent": "1InvestorMarketData/1.0", "Accept": "application/json"}
+        if rest.startswith("coingecko/"):
+            _cg_key = (os.environ.get("COINGECKO_DEMO_API_KEY") or os.environ.get("COINGECKO_API_KEY") or "").strip()
+            if _cg_key:
+                _market_headers["x-cg-demo-api-key"] = _cg_key
         try:
-            data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=12))
+            data = market_cached(upstream, 60, lambda: fetch_json(upstream, timeout=15, headers=_market_headers))
             # Persist last good data for restart + stale fallback
             try:
                 db2 = get_db(); db2.execute("INSERT INTO market_cache (key,data,expires_at,updated_at) VALUES (?,?,?,?) ON CONFLICT (key) DO UPDATE SET data=EXCLUDED.data, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at", (upstream, json.dumps(data), time.time()+60, now_iso())); db2.commit(); db2.close()
@@ -2216,7 +2224,19 @@ class H(BaseHTTPRequestHandler):
                 if _r:
                     return self._json(200, {"stale": True, "data": json.loads(_r["data"]), "note": "Stale cache from DB - upstream failed"})
             except: pass
-            return self._json(502, {"error": f"Market upstream failed: {e}", "fallback": "Showing last known prices in frontend"})
+            _upstream_status = getattr(e, "code", None)
+            _upstream_detail = ""
+            if isinstance(e, urllib.error.HTTPError):
+                try:
+                    _raw_error = e.read(800).decode("utf-8", "replace")
+                    try:
+                        _error_json = json.loads(_raw_error)
+                        _upstream_detail = str(_error_json.get("status", {}).get("error_message") or _error_json.get("error") or _error_json.get("message") or "")
+                    except Exception:
+                        _upstream_detail = _raw_error[:300]
+                except Exception:
+                    pass
+            return self._json(502, {"error": f"Market upstream failed: {type(e).__name__}: {e}", "upstream_status": _upstream_status, "upstream_detail": _upstream_detail[:300], "fallback": "Showing last known prices in frontend"})
 
 if __name__ == "__main__":
     init_db()
