@@ -361,7 +361,7 @@ PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, 
 def valid_account_email(value):
     """Return whether an account email has a basic valid shape."""
     email = str(value or "").strip()
-    return bool(re.fullmatch(r"[^@\\s]+@[^@\\s]+\\.[^@\\s]+", email))
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email))
 
 
 def password_meets_minimum(password):
@@ -2257,7 +2257,7 @@ class H(BaseHTTPRequestHandler):
         if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw): return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
         if len(name) < 2: return self._json(400, {"error": "Name required"})
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"})
         if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
         # Anti-self-referral: referral code must not belong to the same email
         _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
@@ -2408,7 +2408,7 @@ class H(BaseHTTPRequestHandler):
             return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
         token = str(body.get("token","")); pw = str(body.get("password",""))
         if not token: return self._json(400, {"error": "Password reset token required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"})
         # Consume the reset token atomically to prevent concurrent replay.
         db = get_db()
         row = db.execute("DELETE FROM password_resets WHERE token IN (?,?) AND expires_at>=? RETURNING email", (token_digest(token), token, time.time())).fetchone()
