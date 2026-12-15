@@ -732,9 +732,22 @@ class H(BaseHTTPRequestHandler):
             return {}
     def _auth_email(self):
         h = self.headers.get("Authorization", "")
-        if h.startswith("Bearer "):
-            return verify_token(h[7:].strip())
-        return None
+        if not h.startswith("Bearer "):
+            return None
+        email = verify_token(h[7:].strip())
+        if not email:
+            return None
+        try:
+            db = get_db()
+            row = db.execute("SELECT email_verified,status FROM users WHERE email=?", (email,)).fetchone()
+            db.close()
+            if not row or not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
+                return None
+            return email
+        except Exception:
+            try: db.close()
+            except Exception: pass
+            return None
     def _require_owner(self, body):
         oh = owner_hash()
         if not oh:
@@ -1128,14 +1141,60 @@ class H(BaseHTTPRequestHandler):
                     self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
                 except Exception: pass
                 return self._json(200, {"ok": True, "saved": True})
-            # Registration status - owner only
+            # Account status controls - owner only. Success is the active state.
             if path == "/api/registration/status" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401, err)
                 email = str(body.get("email","")).lower().strip(); status = str(body.get("status",""))
-                if not email or status not in ("Pending","Success","Rejected"): return self._json(400, {"error": "email and status Pending/Success/Rejected required"})
-                db = get_db(); db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email)); db.commit(); db.close()
+                if not re.match(r"\\S+@\\S+\\.\\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
+                    return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
+                db = get_db()
+                cur = db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email))
+                if cur.rowcount == 0:
+                    db.close(); return self._json(404, {"error": "User not found"})
+                db.commit(); db.close()
+                self._audit("owner", "account_status_changed", email, "Account status set to " + status, self._ip())
                 return self._json(200, {"ok": True, "email": email, "status": status})
+            # Permanent account deletion - owner only; exact-email confirmation is required.
+            if path == "/api/admin/account/delete" and method == "POST":
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401, err)
+                email = str(body.get("email","")).lower().strip()
+                confirmation = str(body.get("confirmEmail","")).lower().strip()
+                if not re.match(r"\\S+@\\S+\\.\\S+", email): return self._json(400, {"error": "Valid email required"})
+                if confirmation != email: return self._json(400, {"error": "Type the exact account email to confirm permanent deletion"})
+                db = get_db()
+                user = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+                if not user:
+                    db.close(); return self._json(404, {"error": "User not found"})
+                ticket_ids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (email,)).fetchall()]
+                for ticket_id in ticket_ids:
+                    db.execute("DELETE FROM support_replies WHERE ticket_id=?", (ticket_id,))
+                db.execute("DELETE FROM users WHERE email=?", (email,))
+                db.execute("DELETE FROM ledger_entries WHERE email=?", (email,))
+                db.execute("DELETE FROM deposits WHERE email=?", (email,))
+                db.execute("DELETE FROM withdrawals WHERE email=?", (email,))
+                db.execute("DELETE FROM contact_tickets WHERE email=?", (email,))
+                db.execute("DELETE FROM kyc_submissions WHERE email=?", (email,))
+                db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (email, email))
+                db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+                db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
+                db.execute("DELETE FROM failed_logins WHERE email=?", (email,))
+                try:
+                    collection_rows = db.execute("SELECT id,data FROM collections").fetchall()
+                    for collection_row in collection_rows:
+                        try:
+                            record = json.loads(collection_row["data"])
+                            value = record.get("value", record) if isinstance(record, dict) else {}
+                            if isinstance(value, dict) and str(value.get("email","") or "").lower() == email:
+                                db.execute("DELETE FROM collections WHERE id=?", (collection_row["id"],))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                db.commit(); db.close()
+                self._audit("owner", "account_permanently_deleted", email, "Owner permanently deleted account and associated records", self._ip())
+                return self._json(200, {"ok": True, "email": email, "deleted": True})
             # Deposit / Withdraw
             if path == "/api/deposit/request" and method == "POST":
                 return self._deposit(body)
@@ -2052,7 +2111,7 @@ class H(BaseHTTPRequestHandler):
         if not body.get("terms_accepted"): return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
         if not body.get("age_confirmed"): return self._json(422, {"error": "You must confirm you are 18+"})
         plan = str(body.get("plan","Growth")); ref_by = str(body.get("referralCode","") or body.get("referredByCode","") or "NONE")
-        status = "Pending" if (REQUIRE_OWNER_APPROVAL or not AUTO_APPROVE) else "Success"
+        status = "Success"
         db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
         if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
         uid = "u-" + secrets.token_hex(8); code = "CAPE-" + secrets.token_hex(4).upper()
@@ -2069,7 +2128,7 @@ class H(BaseHTTPRequestHandler):
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
         try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
         except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Check email to verify." if em.get("email_sent") else "Account created. Verification email was not sent. Configure the mail service before inviting users."})
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email could not be sent. Use resend verification or contact support."})
 
     def _login(self, body):
         ip = self._ip()
@@ -2091,8 +2150,8 @@ class H(BaseHTTPRequestHandler):
         self._clear_failed_logins(email)
         if not bool(row["email_verified"]):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
-        if row["status"] == "Pending": return self._json(403, {"error": "Account pending owner approval. You will be notified when approved."})
-        if row["status"] == "Rejected": return self._json(403, {"error": "Account was not approved. Contact support."})
+        if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
+        if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
         token = make_token(email)
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
