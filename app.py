@@ -2257,7 +2257,7 @@ class H(BaseHTTPRequestHandler):
         if rate_limited(self._ip(), "forgot_password", 5, 3600):
             return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
         email = str(body.get("email","")).lower().strip()
-        if not re.match(r"\\S+@\\S+\\.\\S+", email): return self._json(400, {"error": "Valid email required"})
+        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
         db = get_db(); exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone(); db.close()
         # Always return ok to avoid leaking which emails exist
         if exists:
