@@ -952,7 +952,10 @@ class H(BaseHTTPRequestHandler):
     def _captcha_new(self):
         a = secrets.randbelow(9) + 1; b = secrets.randbelow(9) + 1
         cid = "cap-" + secrets.token_hex(8)
-        db = get_db(); db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso())); db.commit(); db.close()
+        db = get_db()
+        db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+        db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso()))
+        db.commit(); db.close()
         return {"captcha_id": cid, "question": f"{a} + {b} = ?", "hint": "Human check - solve the addition"}
     def _captcha_ok(self, body):
         cid = str(body.get("captcha_id","") or ""); ans = str(body.get("captcha_answer","") or body.get("captcha","") or "").strip()
@@ -1274,6 +1277,11 @@ class H(BaseHTTPRequestHandler):
                     try: _wl = json.loads(_w["data"]).get("value", [])
                     except: _wl = []
                 return self._json(200, {"ok": True, "wallets": _wl})
+            # One-time addition challenge; bounded by persistent per-IP limits.
+            if path == "/api/captcha" and method == "GET":
+                if rate_limited(self._ip(), "captcha", 30, 3600):
+                    return self._json(429, {"error": "Too many human-check requests. Try again later."})
+                return self._json(200, {"ok": True, **self._captcha_new()})
             # Register
             if path == "/api/register" and method == "POST":
                 return self._register(body)
@@ -2056,14 +2064,18 @@ class H(BaseHTTPRequestHandler):
                 _nm = str(body.get("name", "") or "").strip()
                 _cur = str(body.get("current_password", "") or "")
                 _new = str(body.get("new_password", "") or "")
-                if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and len(_new) < 8: return self._json(400, {"error": "New password must be at least 8 characters"})
+                if _nm and (len(_nm) < 2 or len(_nm) > 120): return self._json(400, {"error": "Name must be between 2 and 120 characters"})
+                if _new and (len(_new) < 12 or len(_new) > 256): return self._json(400, {"error": "New password must be 12–256 characters"})
+                if len(_cur) > 256: return self._json(400, {"error": "Current password is invalid"})
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                _new_token = None
                 if _new:
                     if not _cur or not verify_password(_cur, _u["password_hash"]):
                         db.close(); return self._json(401, {"error": "Current password is incorrect"})
-                    db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
+                    _version = int(_u["auth_version"] or 2) + 1
+                    db.execute("UPDATE users SET password_hash=?, auth_version=?, updated_at=? WHERE email=?", (hash_password(_new), _version, now_iso(), _em))
+                    _new_token = make_token(_em, _version)
                 if _nm:
                     db.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_nm, now_iso(), _em))
                 db.commit()
@@ -2071,19 +2083,14 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 try: self._audit(_em, "profile_update", _em, "Profile updated", self._ip())
                 except Exception: pass
-                return self._json(200, {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}})
+                _response = {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}}
+                if _new_token: _response["token"] = _new_token
+                return self._json(200, _response)
             # ---- Resend verification (alias) ----
             # Same behaviour as /api/auth/resend-verification. Some clients
             # call the shorter path; both must work.
             if path == "/api/resend-verification" and method == "POST":
-                _em = str(body.get("email","")).lower().strip()
-                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
-                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
-                if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
-                if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
-                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
-                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
-                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
+                return self._resend_verification(body)
             # Generic collections
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
