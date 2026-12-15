@@ -30,7 +30,7 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
 import psycopg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
@@ -369,6 +369,38 @@ def make_token(email):
     payload = f"{email}.{exp}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
+
+# Owner access uses a short-lived server-signed session, never the reusable passcode hash.
+OWNER_SESSION_TTL = 15 * 60
+
+def make_owner_token():
+    key = _active_signing_key()
+    if not key:
+        raise RuntimeError("JWT_SECRET env is required")
+    exp = int(time.time()) + OWNER_SESSION_TTL
+    nonce = secrets.token_urlsafe(18)
+    binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+    payload = f"owner.{exp}.{nonce}.{binding}"
+    sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+def verify_owner_token(token):
+    try:
+        prefix, exp, nonce, binding, sig = str(token or "").rsplit(".", 4)
+        exp_i = int(exp)
+        if prefix != "owner" or exp_i <= time.time() or exp_i > time.time() + OWNER_SESSION_TTL + 30 or len(nonce) < 20:
+            return False
+        for key in _get_signing_keys():
+            expected_binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+            if not hmac.compare_digest(expected_binding, binding):
+                continue
+            payload = f"{prefix}.{exp}.{nonce}.{binding}"
+            expected = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, sig):
+                return True
+        return False
+    except Exception:
+        return False
 
 def verify_token(token):
     # v12: try active key first, then every stored key + env, so rotation does not kill live sessions.
@@ -712,24 +744,38 @@ class H(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin", "")
         if origin and origin in CORS_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Hash")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Vary", "Origin")
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.send_header("Cache-Control", "no-store")
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
-        self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("X-Frame-Options", "DENY"); self.send_header("Referrer-Policy", "strict-origin-when-cross-origin"); self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self):
-        self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
+        self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
     def _body(self):
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n) if n else b""
-            return json.loads(raw.decode() or "{}") if raw else {}
-        except Exception:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > 1024 * 1024:
+            raise ValueError("Request body too large")
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
             return {}
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("Request body must be valid JSON")
+        if not isinstance(value, dict):
+            raise ValueError("Request body must be a JSON object")
+        return value
     def _auth_email(self):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
@@ -749,14 +795,14 @@ class H(BaseHTTPRequestHandler):
             except Exception: pass
             return None
     def _require_owner(self, body):
-        oh = owner_hash()
-        if not oh:
+        if not owner_hash():
             return (False, {"error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
-        given = str(body.get("ownerHash", "") or self.headers.get("X-Owner-Hash", "") or "").lower().strip()
+        # Only short-lived signed sessions are accepted; never accept reusable passcode hashes or URL credentials.
+        given = str((body or {}).get("ownerToken", "") or self.headers.get("X-Owner-Token", "") or "").strip()
         if not given:
-            return (False, {"error": "ownerHash required"})
-        if not hmac.compare_digest(given, oh):
-            return (False, {"error": "ownerHash is incorrect"})
+            return (False, {"error": "Owner session required. Unlock the owner portal again."})
+        if not verify_owner_token(given):
+            return (False, {"error": "Owner session expired or invalid. Unlock the owner portal again."})
         return (True, None)
     def _audit(self, actor, action, target, detail, ip=""):
         try:
@@ -808,7 +854,20 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
     def _ip(self):
-        return self.headers.get("X-Forwarded-For", self.client_address[0] if self.client_address else "unknown").split(",")[0].strip()
+        # Render appends the connecting client address to X-Forwarded-For. Use the
+        # rightmost valid address, not the leftmost client-supplied value, which is spoofable.
+        forwarded = []
+        for value in (self.headers.get_all("X-Forwarded-For", []) or []):
+            forwarded.extend(part.strip() for part in value.split(",") if part.strip())
+        for candidate in reversed(forwarded):
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+        try:
+            return str(ipaddress.ip_address(self.client_address[0]))
+        except Exception:
+            return "unknown"
 
     def do_GET(self): self._route("GET")
     def do_POST(self): self._route("POST")
@@ -819,8 +878,8 @@ class H(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
-        body = self._body() if method in ("POST", "PUT") else {}
         try:
+            body = self._body() if method in ("POST", "PUT") else {}
             # Root - friendly status for visiting backend URL directly (API-only, no homepage)
             if path == "/" and method == "GET":
                 return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})
@@ -858,8 +917,8 @@ class H(BaseHTTPRequestHandler):
                 return self._market(path, query)
             # Owner-only payout inventory, including verification notes and non-public drafts.
             if path == "/api/payouts/all" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); rows = db.execute("SELECT id,data,created_at,updated_at FROM collections WHERE collection='cape-oreo-payouts' ORDER BY created_at DESC").fetchall(); db.close()
                 items = []
@@ -968,8 +1027,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(201, {"ok": True, "payout": _pay})
             # Fix 3: Owner deposits list (all users)
             if path == "/api/deposits/all" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -1038,8 +1097,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
             if path == "/api/editor/current" and method == "GET":
-                _oh = self.headers.get("X-Owner-Hash", "") or (query.get("ownerHash", [""])[0] if "ownerHash" in query else "")
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "") or (self.headers.get("X-Owner-Token", ""))
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 # Private editor snapshot: owner-only. The public app gets a sanitized settings view.
                 db = get_db()
@@ -1066,8 +1125,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200 if _res.get("email_sent") else 502, {"ok": bool(_res.get("email_sent")), "email_sent": bool(_res.get("email_sent")), "provider": _res.get("provider", _provider), "detail": _res})
             # Fix 2: Owner wallets list (same as public, owner-gated)
             if path == "/api/wallets" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _w = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-wallets' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
                 _wl = []
@@ -1104,13 +1163,17 @@ class H(BaseHTTPRequestHandler):
             # Settings / wallets - owner only, no bypass
             # Owner verify - Editor unlock
             if path == "/api/owner/verify" and method == "POST":
-                if rate_limited(self._ip(), "owner_verify", 5, 900):
+                if rate_limited(self._ip(), "owner_verify", 5, 900) or rate_limited("global-owner", "owner_verify_global", 20, 900):
                     return self._json(429, {"ok": False, "error": "Too many owner verification attempts. Try again in 15 minutes."})
                 _oh = str(body.get("ownerHash","") or "").lower().strip()
                 if not _oh: return self._json(400, {"ok": False, "error": "ownerHash required"})
-                if not owner_hash(): return self._json(503, {"ok": False, "error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
-                if not hmac.compare_digest(_oh, owner_hash()): return self._json(401, {"ok": False, "error": "Incorrect passcode"})
-                return self._json(200, {"ok": True})
+                _configured_owner = owner_hash()
+                if not _configured_owner: return self._json(503, {"ok": False, "error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
+                if not hmac.compare_digest(_oh, _configured_owner): return self._json(401, {"ok": False, "error": "Incorrect passcode"})
+                try:
+                    return self._json(200, {"ok": True, "ownerToken": make_owner_token(), "expiresIn": OWNER_SESSION_TTL})
+                except RuntimeError:
+                    return self._json(503, {"ok": False, "error": "Owner sessions are unavailable. Contact the site administrator."})
             if path == "/api/settings" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
@@ -1146,7 +1209,7 @@ class H(BaseHTTPRequestHandler):
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401, err)
                 email = str(body.get("email","")).lower().strip(); status = str(body.get("status",""))
-                if not re.match(r"\\S+@\\S+\\.\\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
+                if not re.match(r"\S+@\S+\.\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
                     return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
                 db = get_db()
                 cur = db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email))
@@ -1251,9 +1314,9 @@ class H(BaseHTTPRequestHandler):
             # ---- v12: Deposit recheck (re-run Tronscan for a Pending deposit) ----
             if path == "/api/deposit/recheck" and method == "POST":
                 _em = self._auth_email()
-                _oh2 = str(body.get("ownerHash", "") or self.headers.get("X-Owner-Hash", "") or "")
-                _is_owner = bool(_oh2 and owner_hash() and hmac.compare_digest(_oh2.lower().strip(), owner_hash()))
-                if not _em and not _is_owner: return self._json(401, {"error": "Login required"})
+                _owner_ok, _owner_err = self._require_owner(body)
+                _is_owner = bool(_owner_ok)
+                if not _em and not _is_owner: return self._json(401, _owner_err or {"error": "Login required"})
                 _did = str(body.get("deposit_id", "") or body.get("id", "") or "")
                 _tx = str(body.get("tx_hash", "") or body.get("txHash", "") or "")
                 db = get_db()
@@ -1519,8 +1582,8 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); _rows = db.execute("SELECT id,email,amount,currency,wallet_address,status,payout_hash,created_at,decided_at FROM withdrawals WHERE email=? ORDER BY created_at DESC", (_em,)).fetchall(); db.close()
                 return self._json(200, {"ok": True, "withdrawals": [dict(r) for r in _rows]})
             if path == "/api/withdrawals/all" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _body2 = {"ownerHash": _oh}
+                _oh = self.headers.get("X-Owner-Token", "")
+                _body2 = {"ownerToken": _oh}
                 _ok, _err = self._require_owner(_body2)
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
@@ -1540,8 +1603,8 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); _row = db.execute("SELECT id,status,created_at,decided_at,reason FROM kyc_submissions WHERE email=? ORDER BY created_at DESC LIMIT 1", (_em,)).fetchone(); db.close()
                 return self._json(200, {"ok": True, "kyc": dict(_row) if _row else None})
             if path == "/api/kyc/list" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -1586,14 +1649,14 @@ class H(BaseHTTPRequestHandler):
             # ---- UPGRADE 8: Market status handled above (before generic market handler) ----
             # ---- UPGRADE 9: Admin ----
             if path == "/api/admin/overview" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _u = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]; _p = db.execute("SELECT COUNT(*) c FROM users WHERE status='Pending'").fetchone()["c"]; _dep = db.execute("SELECT COALESCE(SUM(amount),0) s FROM deposits WHERE status='Credited'").fetchone()["s"]; _wd = db.execute("SELECT COUNT(*) c FROM withdrawals WHERE status='Pending'").fetchone()["c"]; _k = db.execute("SELECT COUNT(*) c FROM kyc_submissions WHERE status='Pending'").fetchone()["c"]; _t = db.execute("SELECT COUNT(*) c FROM contact_tickets WHERE status='Open'").fetchone()["c"]; db.close()
                 return self._json(200, {"ok": True, "overview": {"users": _u, "pending_users": _p, "total_deposits_credited": float(_dep or 0), "pending_withdrawals": _wd, "pending_kyc": _k, "open_tickets": _t}})
             if path == "/api/admin/users" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 _q = (query.get("q", [""])[0] or "").lower(); _st = query.get("status", [""])[0]; _pl = query.get("plan", [""])[0]
                 db = get_db()
@@ -1613,8 +1676,8 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 return self._json(200, {"ok": True, "users": _user_items, "count": len(_user_items)})
             if path == "/api/admin/audit" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db()
                 _rows = db.execute("SELECT actor,action,target,detail,ip,created_at FROM audit_log ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -1622,8 +1685,8 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 return self._json(200, {"ok": True, "audit": [dict(r) for r in _rows], "failed_logins": [dict(r) for r in _failed]})
             if path == "/api/admin/export" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 _kind = query.get("kind", ["users"])[0]
                 db = get_db()
@@ -1637,8 +1700,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "kind": _kind, "csv": "\n".join(_lines), "count": len(_rows)})
             # ---- UPGRADE 10+18: Tickets ----
             if path == "/api/tickets" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -1672,8 +1735,8 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "status": _st})
             # Editor publish is handled by the canonical owner-editor handler above.
             if path == "/api/editor/versions" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _rows = db.execute("SELECT version,note,created_at,created_by FROM editor_versions ORDER BY version DESC").fetchall(); db.close()
                 return self._json(200, {"ok": True, "versions": [dict(r) for r in _rows]})
@@ -1695,8 +1758,8 @@ class H(BaseHTTPRequestHandler):
                 self._audit("owner", "editor_rollback", f"v{_ver}", "Rolled back editor", self._ip())
                 return self._json(200, {"ok": True, "version": _ver, "snapshot": _snap})
             if path == "/api/editor/preview" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 # v12: preview must read the same record the site reads (editor-settings), not the old backend-config copy.
                 db = get_db(); _cfg = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _ver = db.execute("SELECT version,created_at FROM editor_versions ORDER BY version DESC LIMIT 1").fetchone(); db.close()
@@ -1755,8 +1818,8 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); db.execute("INSERT INTO analytics_events (id,event,page,anon_id,created_at) VALUES (?,?,?,?,?)", ("an-" + secrets.token_hex(8), _ev, _pg, _anon, now_iso())); db.commit(); db.close()
                 return self._json(200, {"ok": True})
             if path == "/api/analytics/summary" and method == "GET":
-                _oh = query.get("ownerHash", [self.headers.get("X-Owner-Hash", "")])[0]
-                _ok, _err = self._require_owner({"ownerHash": _oh})
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _by_ev = db.execute("SELECT event, COUNT(*) c FROM analytics_events GROUP BY event ORDER BY c DESC").fetchall(); _by_pg = db.execute("SELECT page, COUNT(*) c FROM analytics_events GROUP BY page ORDER BY c DESC LIMIT 20").fetchall(); _total = db.execute("SELECT COUNT(*) c FROM analytics_events").fetchone()["c"]; db.close()
                 return self._json(200, {"ok": True, "total_events": _total, "by_event": [dict(r) for r in _by_ev], "by_page": [dict(r) for r in _by_pg], "privacy": "Anonymous, cookie-free, no PII, no IP stored. Anon ID is a daily hash, not a user ID."})
@@ -1885,8 +1948,11 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
             return self._json(404, {"error": "Not found", "path": path})
+        except ValueError as e:
+            message = str(e)
+            return self._json(413 if "too large" in message.lower() else 400, {"error": message})
         except Exception as e:
-            return self._json(500, {"error": str(e)})
+            return self._json(500, {"error": "Internal server error"})
 
     def _put_collection(self, coll, value, cid=None):
         db = get_db()
@@ -1956,19 +2022,14 @@ class H(BaseHTTPRequestHandler):
         # - PUBLIC read (no login): editor-settings, wallets (deposit addresses), payouts, plans, faq, legal, editor_versions
         #   (wallets/payouts are owner-published, not user PII; payouts strip email below)
         # - PRIVATE read/write: terminal-accounts, deposits, withdrawals, transactions, kyc, contact-messages, referrals, sessions, pending-sync
-        #   require Bearer (own rows only) or ownerHash (all rows).
+        #   require Bearer (own rows only) or a short-lived owner session (all rows).
         # - OWNER-only write: editor-settings, backend-config, wallets, payouts, editor_versions
         PUBLIC_READ = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans", "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
         OWNER_ONLY_WRITE = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
         requester = self._auth_email()
-        owner_ok = False
-        _oh = str((body or {}).get("ownerHash", "") or "") if isinstance(body, dict) else ""
-        if not _oh and "ownerHash" in query:
-            _oh = str(query.get("ownerHash", [""])[0] or "")
-        if not _oh:
-            _oh = str(self.headers.get("X-Owner-Hash", "") or "")
-        if _oh and owner_hash() and hmac.compare_digest(_oh.lower().strip(), owner_hash()):
-            owner_ok = True
+        _owner_body = body if isinstance(body, dict) else {}
+        _owner_ok, _owner_err = self._require_owner(_owner_body)
+        owner_ok = bool(_owner_ok)
         if method == "GET" and coll == "cape-oreo-wallets" and not ENABLE_DEPOSITS and not owner_ok:
             return self._json(200, {"ok": True, "records": [], "collection": coll, "count": 0})
         db = get_db()
@@ -2191,6 +2252,10 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "email": row["email"], "verified": True})
 
     def _forgot(self, body):
+        # Limit reset-email generation to reduce inbox abuse; keep the response
+        # identical for existing and unknown accounts to prevent enumeration.
+        if rate_limited(self._ip(), "forgot_password", 5, 3600):
+            return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
         email = str(body.get("email","")).lower().strip()
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
         db = get_db(); exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone(); db.close()
@@ -2222,11 +2287,20 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
 
     def _reset(self, body):
+        if rate_limited(self._ip(), "reset_password", 10, 3600):
+            return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
         token = str(body.get("token","")); pw = str(body.get("password",""))
         if not token or len(pw) < 8: return self._json(400, {"error": "Token and 8+ character password required"})
-        db = get_db(); row = db.execute("SELECT * FROM password_resets WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"])); db.execute("DELETE FROM password_resets WHERE token=?", (token,)); db.commit(); db.close()
+        # Consume the reset token atomically to prevent concurrent replay.
+        db = get_db()
+        row = db.execute("DELETE FROM password_resets WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        if not row:
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"]))
+        db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
+        db.commit()
+        db.close()
         self._clear_failed_logins(row["email"])
         return self._json(200, {"ok": True})
 
