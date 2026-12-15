@@ -1209,7 +1209,7 @@ class H(BaseHTTPRequestHandler):
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401, err)
                 email = str(body.get("email","")).lower().strip(); status = str(body.get("status",""))
-                if not re.match(r"\\S+@\\S+\\.\\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
+                if not re.match(r"\S+@\S+\.\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
                     return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
                 db = get_db()
                 cur = db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email))
@@ -2267,7 +2267,7 @@ class H(BaseHTTPRequestHandler):
             mail_result = send_email(
                 email,
                 "Reset your Cape Oreo password",
-                f"Hello,\\n\\nWe received a request to reset the password for your Cape Oreo account.\\n\\nUse this secure link to choose a new password (expires in 1 hour):\\n{link}\\n\\nIf you did not request this, you can safely ignore this message."
+                f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message."
             )
             # Never log reset links, tokens, recipient addresses, or OAuth credentials.
             if not mail_result.get("email_sent"):
