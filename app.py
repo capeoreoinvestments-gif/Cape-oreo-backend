@@ -2156,140 +2156,242 @@ class H(BaseHTTPRequestHandler):
 
     def _collection(self, method, path, body, query):
         parts = [p for p in path.split("/") if p]
-        if len(parts) < 3: return self._json(400, {"error": "collection name required"})
-        coll = urllib.parse.unquote(parts[2]); rid = urllib.parse.unquote(parts[3]) if len(parts) > 3 else None
-        # v12: /api/collection is NOT open. Auth + PII rules:
-        # - PUBLIC read (no login): editor-settings, wallets (deposit addresses), payouts, plans, faq, legal, editor_versions
-        #   (wallets/payouts are owner-published, not user PII; payouts strip email below)
-        # - PRIVATE read/write: terminal-accounts, deposits, withdrawals, transactions, kyc, contact-messages, referrals, sessions, pending-sync
-        #   require Bearer (own rows only) or a short-lived owner session (all rows).
-        # - OWNER-only write: editor-settings, backend-config, wallets, payouts, editor_versions
-        PUBLIC_READ = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans", "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
-        OWNER_ONLY_WRITE = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
+        if len(parts) < 3:
+            return self._json(400, {"error": "collection name required"})
+        coll = urllib.parse.unquote(parts[2])
+        rid = urllib.parse.unquote(parts[3]) if len(parts) > 3 else None
+        ALLOWED_COLLECTIONS = {
+            "cape-oreo-backend-config", "cape-oreo-deposits", "cape-oreo-editor-session",
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-editor-versions",
+            "cape-oreo-logins", "cape-oreo-owner-access", "cape-oreo-payouts",
+            "cape-oreo-pending-registrations", "cape-oreo-pending-sync", "cape-oreo-plans",
+            "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-referrals", "cape-oreo-registrations",
+            "cape-oreo-session", "cape-oreo-terminal-accounts", "cape-oreo-transactions",
+            "cape-oreo-visitor-view", "cape-oreo-wallets", "cape-oreo-withdrawals",
+            "cape-oreo-kyc", "cape-oreo-contact-messages", "memory"
+        }
+        if coll not in ALLOWED_COLLECTIONS:
+            return self._json(404, {"error": "Unknown collection"})
+        PUBLIC_READ = {
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks",
+            "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans",
+            "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions"
+        }
+        OWNER_ONLY_WRITE = {
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks",
+            "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts",
+            "cape-oreo-editor-versions", "cape-oreo-editor-session", "cape-oreo-owner-access"
+        }
         requester = self._auth_email()
-        _owner_body = body if isinstance(body, dict) else {}
-        _owner_ok, _owner_err = self._require_owner(_owner_body)
-        owner_ok = bool(_owner_ok)
+        owner_ok, _owner_error = self._require_owner(body if isinstance(body, dict) else {})
+        owner_ok = bool(owner_ok)
+
         if method == "GET" and coll == "cape-oreo-wallets" and not ENABLE_DEPOSITS and not owner_ok:
             return self._json(200, {"ok": True, "records": [], "collection": coll, "count": 0})
-        db = get_db()
+
         if method == "GET" and not rid:
             if coll not in PUBLIC_READ and not requester and not owner_ok:
-                db.close(); return self._json(401, {"error": "Login required to read this collection"})
-            rows = db.execute("SELECT id, data FROM collections WHERE collection=? ORDER BY created_at", (coll,)).fetchall(); db.close()
+                return self._json(401, {"error": "Login required to read this collection"})
+            db = get_db()
+            rows = db.execute("SELECT id, data FROM collections WHERE collection=? ORDER BY created_at", (coll,)).fetchall()
+            db.close()
             out = []
-            for r in rows:
-                try: v = json.loads(r["data"])
-                except Exception: v = {}
-                raw_val = v.get("value", v) if isinstance(v, dict) else v
+            for row in rows:
+                try:
+                    stored = json.loads(row["data"])
+                except Exception:
+                    stored = {}
+                raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+
                 if coll in {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config"} and not owner_ok:
-                    # Do not expose private snapshot chunks or backend configuration to public callers.
-                    if coll == "cape-oreo-editor-settings" and isinstance(raw_val, dict):
-                        _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
-                        _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
-                        _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
-                        _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
-                        _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
-                        raw_val = {"site":_site,"texts":_texts,"faqItems":raw_val.get("faqItems",[]),"editorPlans":raw_val.get("editorPlans",[]),"editorPayouts":[{k:x for k,x in p.items() if k not in ("email","ownerHash","verification_note","note")} for p in _pays],"depositWallets":_wallets,"wallets":_wallets,"savedAt":raw_val.get("savedAt")}
-                    else:
-                        db.close(); return self._json(401, {"error":"Owner login required to access editor data"})
-                if not isinstance(raw_val, dict):
-                    out.append({"id": r["id"], "value": raw_val}); continue
-                # Ownership filter for private collections: non-owner sees only own email rows.
-                if coll not in PUBLIC_READ and not owner_ok and requester:
-                    row_email = str(raw_val.get("email", "") or "").lower()
-                    # Rows without an email (e.g. editor chunks) are not private; allow them only if coll is public.
-                    if row_email and row_email != requester.lower():
+                    if coll != "cape-oreo-editor-settings" or not isinstance(raw_val, dict):
+                        return self._json(401, {"error": "Owner login required to access editor data"})
+                    _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
+                    _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
+                    _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
+                    _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
+                    _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                    raw_val = {
+                        "site": _site, "texts": _texts, "faqItems": raw_val.get("faqItems", []),
+                        "editorPlans": raw_val.get("editorPlans", []),
+                        "editorPayouts": [{k: x for k, x in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _pays],
+                        "depositWallets": _wallets, "wallets": _wallets, "savedAt": raw_val.get("savedAt")
+                    }
+
+                if coll not in PUBLIC_READ and not owner_ok:
+                    row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                    if not requester or not row_email or row_email != requester.lower():
                         continue
+
+                if not isinstance(raw_val, dict):
+                    if coll in PUBLIC_READ or owner_ok:
+                        out.append({"id": row["id"], "value": raw_val})
+                    continue
+
                 if coll == "cape-oreo-terminal-accounts":
                     email = str(raw_val.get("email", "") or "").lower()
-                    bal = compute_balances(email) if email else {}
+                    balances = compute_balances(email) if email else {}
                     clean = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)
-                    # Terminal accounts: a non-owner must not see another user's balances at all (already filtered above).
-                    out.append({"id": r["id"], "value": {**clean, **bal, "computed_from_ledger": True}})
+                    out.append({"id": row["id"], "value": {**clean, **balances, "computed_from_ledger": True}})
                 elif coll == "cape-oreo-payouts":
-                    # Only owner-verified records are public. Never expose recipient email or internal review notes.
-                    if raw_val.get("verified_by_owner") is not True:
+                    if not owner_ok and raw_val.get("verified_by_owner") is not True:
                         continue
                     clean = dict(self._strip_secrets(raw_val))
-                    clean.pop("email", None)
-                    clean.pop("verification_note", None)
-                    clean.pop("note", None)
-                    out.append({"id": r["id"], "value": clean})
+                    if not owner_ok:
+                        clean.pop("email", None)
+                        clean.pop("verification_note", None)
+                        clean.pop("note", None)
+                    out.append({"id": row["id"], "value": clean})
                 else:
-                    out.append({"id": r["id"], "value": self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)})
+                    out.append({"id": row["id"], "value": self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)})
             return self._json(200, {"ok": True, "records": out, "collection": coll, "count": len(out)})
+
         if method == "GET" and rid:
-            row = db.execute("SELECT id, data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone(); db.close()
-            if not row: return self._json(404, {"error": "Not found"})
-            try: v = json.loads(row["data"])
-            except Exception: v = {}
-            _val = v.get("value", v) if isinstance(v, dict) else v
-            if isinstance(_val, dict):
-                if coll not in PUBLIC_READ and not owner_ok:
-                    if not requester: return self._json(401, {"error": "Login required"})
-                    row_email = str(_val.get("email", "") or "").lower()
-                    if row_email and row_email != requester.lower(): return self._json(403, {"error": "Not your record"})
-                _val = self._strip_pii(_val, is_owner=owner_ok, requester_email=requester)
-            return self._json(200, {"ok": True, "data": {"id": row["id"], "value": _val}})
+            db = get_db()
+            row = db.execute("SELECT id, data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
+            db.close()
+            if not row:
+                return self._json(404, {"error": "Not found"})
+            try:
+                stored = json.loads(row["data"])
+            except Exception:
+                stored = {}
+            raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+
+            if coll not in PUBLIC_READ and not owner_ok:
+                row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                if not requester:
+                    return self._json(401, {"error": "Login required"})
+                if not row_email or row_email != requester.lower():
+                    return self._json(403, {"error": "Not your record"})
+
+            if coll in {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config"} and not owner_ok:
+                if coll != "cape-oreo-editor-settings" or not isinstance(raw_val, dict):
+                    return self._json(401, {"error": "Owner login required to access editor data"})
+                _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
+                _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
+                _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
+                _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
+                _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                raw_val = {
+                    "site": _site, "texts": _texts, "faqItems": raw_val.get("faqItems", []),
+                    "editorPlans": raw_val.get("editorPlans", []),
+                    "editorPayouts": [{k: x for k, x in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _pays],
+                    "depositWallets": _wallets, "wallets": _wallets, "savedAt": raw_val.get("savedAt")
+                }
+            if coll == "cape-oreo-payouts" and not owner_ok and isinstance(raw_val, dict) and raw_val.get("verified_by_owner") is not True:
+                return self._json(404, {"error": "Not found"})
+            if coll == "cape-oreo-terminal-accounts" and isinstance(raw_val, dict):
+                email = str(raw_val.get("email", "") or "").lower()
+                balances = compute_balances(email) if email else {}
+                clean = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)
+                raw_val = {**clean, **balances, "computed_from_ledger": True}
+            else:
+                raw_val = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester) if isinstance(raw_val, dict) else raw_val
+            return self._json(200, {"ok": True, "data": {"id": row["id"], "value": raw_val}})
+
         if method in ("POST", "PUT"):
             if coll in {"cape-oreo-deposits", "cape-oreo-withdrawals"}:
                 return self._json(409, {"error": "Use the dedicated authenticated transaction request endpoint. Generic collection writes are disabled for financial records."})
             if coll == "cape-oreo-kyc":
                 return self._json(503, {"error": "Identity verification is disabled until a secure verification provider, encrypted storage, and privacy and retention controls are configured."})
-            # Writes require auth, except owner-only collections require ownerHash.
             if coll in OWNER_ONLY_WRITE:
-                if not owner_ok: return self._json(401, {"error": "Owner required for this collection"})
-            else:
-                if not requester and not owner_ok: return self._json(401, {"error": "Login required to write this collection"})
+                if not owner_ok:
+                    return self._json(401, {"error": "Owner required for this collection"})
+            elif not requester and not owner_ok:
+                return self._json(401, {"error": "Login required to write this collection"})
+            if rate_limited(self._ip(), "collection_write", 120, 300):
+                return self._json(429, {"error": "Too many collection writes. Try again later."})
+
             val = body.get("value", body) if isinstance(body, dict) else {}
-            if not isinstance(val, dict): val = {}
-            if coll in {"cape-oreo-deposits", "cape-oreo-withdrawals", "cape-oreo-kyc"} and requester and not _email_is_verified(requester):
-                return self._json(403, {"error": "Verify your email before using deposits, withdrawals or identity verification."})
-            # A user may only write rows for their own email.
+            if not isinstance(val, dict):
+                return self._json(400, {"error": "Collection value must be an object"})
+            val = self._strip_secrets(val)
             if not owner_ok and requester:
-                v_email = str(val.get("email", "") or "").lower()
-                if v_email and v_email != requester.lower():
+                value_email = str(val.get("email", "") or "").lower()
+                if value_email and value_email != requester.lower():
                     return self._json(403, {"error": "You can only write your own records"})
-                if not v_email:
-                    val = dict(val); val["email"] = requester.lower()
-            if coll == "cape-oreo-terminal-accounts" and isinstance(val, dict):
-                for k in ("deposits_total","pnl_total","total_balance","available","total"):
-                    val.pop(k, None)
+                if not value_email:
+                    val = dict(val)
+                    val["email"] = requester.lower()
+            if coll == "cape-oreo-terminal-accounts":
+                val = dict(val)
+                for key in ("deposits_total", "pnl_total", "total_balance", "available", "total"):
+                    val.pop(key, None)
+
+            if method == "PUT" and not rid:
+                return self._json(400, {"error": "Record ID required for update"})
+            target_id = rid if method == "PUT" else body.get("id")
+            if target_id and not owner_ok:
+                db = get_db()
+                existing = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (target_id, coll)).fetchone()
+                db.close()
+                if existing:
+                    try:
+                        existing_stored = json.loads(existing["data"])
+                        existing_val = existing_stored.get("value", existing_stored) if isinstance(existing_stored, dict) else existing_stored
+                    except Exception:
+                        existing_val = {}
+                    existing_email = str(existing_val.get("email", "") or "").lower() if isinstance(existing_val, dict) else ""
+                    if not existing_email or existing_email != requester.lower():
+                        return self._json(403, {"error": "You cannot replace another user's record"})
+                elif method == "PUT":
+                    return self._json(404, {"error": "Record not found"})
+
             payload = {"value": val, "savedAt": now_iso()}
-            if body.get("idempotency_key"): payload["idempotency_key"] = body["idempotency_key"]
-            # v12: validate BEFORE returning success. Mirror returns (ok, error); on failure delete row + return 400.
+            if body.get("idempotency_key"):
+                payload["idempotency_key"] = body["idempotency_key"]
             if method == "PUT" and rid:
                 nid = self._put_collection(coll, payload, rid)
-                ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or "")
+                ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key", "") or "")
                 if not ok_m:
                     try:
-                        _dbd = get_db(); _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll)); _dbd.commit(); _dbd.close()
-                    except Exception: pass
+                        _dbd = get_db()
+                        _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll))
+                        _dbd.commit()
+                        _dbd.close()
+                    except Exception:
+                        pass
                     return self._json(400, {"error": err_m or "Save failed"})
-                return self._json(200, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester) if isinstance(val, dict) else val}})
-            nid = self._put_collection(coll, payload, body.get("id"))
-            ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or body.get("idempotencyKey","") or "")
+                return self._json(200, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester)}})
+            nid = self._put_collection(coll, payload, target_id)
+            ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key", "") or body.get("idempotencyKey", "") or "")
             if not ok_m:
                 try:
-                    _dbd = get_db(); _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll)); _dbd.commit(); _dbd.close()
-                except Exception: pass
+                    _dbd = get_db()
+                    _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll))
+                    _dbd.commit()
+                    _dbd.close()
+                except Exception:
+                    pass
                 return self._json(400, {"error": err_m or "Save failed"})
-            return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester) if isinstance(val, dict) else val}})
+            return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester)}})
+
         if method == "DELETE" and rid:
-            # Delete requires owner, or the row owner.
             if not owner_ok:
-                if not requester: return self._json(401, {"error": "Login required"})
-                _row = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
-                if _row:
-                    try:
-                        _v = json.loads(_row["data"]); _vv = _v.get("value", _v) if isinstance(_v, dict) else {}
-                        if isinstance(_vv, dict) and str(_vv.get("email","")).lower() and str(_vv.get("email","")).lower() != requester.lower():
-                            db.close(); return self._json(403, {"error": "Not your record"})
-                    except Exception: pass
-            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll)); db.commit(); db.close()
+                if not requester:
+                    return self._json(401, {"error": "Login required"})
+                db = get_db()
+                row = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
+                db.close()
+                if not row:
+                    return self._json(404, {"error": "Not found"})
+                try:
+                    stored = json.loads(row["data"])
+                    raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+                except Exception:
+                    raw_val = {}
+                row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                if not row_email or row_email != requester.lower():
+                    return self._json(403, {"error": "Not your record"})
+            if rate_limited(self._ip(), "collection_delete", 60, 300):
+                return self._json(429, {"error": "Too many delete requests. Try again later."})
+            db = get_db()
+            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll))
+            db.commit()
+            db.close()
             return self._json(200, {"ok": True})
-        db.close(); return self._json(405, {"error": "Method not allowed"})
+        return self._json(405, {"error": "Method not allowed"})
 
 
     def _register(self, body):
