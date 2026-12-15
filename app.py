@@ -877,10 +877,14 @@ class H(BaseHTTPRequestHandler):
     def _security_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Permitted-Cross-Domain-Policies", "none")
         # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
@@ -891,8 +895,12 @@ class H(BaseHTTPRequestHandler):
         self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n < 0 or n > 1024 * 1024:
+        if n < 0 or n > MAX_BODY_BYTES:
             raise ValueError("Request body too large")
+        if n:
+            content_type = (self.headers.get("Content-Type", "").split(";", 1)[0] or "").strip().lower()
+            if content_type != "application/json":
+                raise ValueError("Content-Type must be application/json")
         raw = self.rfile.read(n) if n else b""
         if not raw:
             return {}
@@ -907,18 +915,23 @@ class H(BaseHTTPRequestHandler):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
             return None
-        email = verify_token(h[7:].strip())
-        if not email:
+        verified = verify_token(h[7:].strip())
+        if not verified:
             return None
+        email, token_version = verified
+        db = None
         try:
             db = get_db()
-            row = db.execute("SELECT email_verified,status FROM users WHERE email=?", (email,)).fetchone()
+            row = db.execute("SELECT email_verified,status,auth_version FROM users WHERE email=?", (email,)).fetchone()
             db.close()
             if not row or not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
                 return None
+            if int(row["auth_version"] or 2) != int(token_version):
+                return None
             return email
         except Exception:
-            try: db.close()
+            try:
+                if db: db.close()
             except Exception: pass
             return None
     def _require_owner(self, body):
