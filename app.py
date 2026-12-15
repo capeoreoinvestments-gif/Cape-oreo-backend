@@ -218,6 +218,31 @@ class PostgresConnection:
 
 def get_db(): return PostgresConnection()
 
+def _strip_secret_fields(val):
+    blocked = {
+        "password", "passwordhash", "password_hash", "hashedpassword", "hashed_password",
+        "passcode", "passcodehash", "passcode_hash", "ownerpasscode", "ownerhash",
+        "token", "apitoken", "sessiontoken", "session_token", "access_token", "refreshtoken",
+        "refresh_token", "verificationtoken", "verification_token", "resettoken", "reset_token",
+        "secret", "secretkey", "secret_key", "clientsecret", "client_secret", "apikey", "api_key",
+        "apisecret", "api_secret", "jwt", "jwtsecret", "jwt_secret", "authorization", "cookie",
+        "privatekey", "private_key", "mnemonic", "seedphrase", "seed_phrase", "recoveryphrase",
+        "recovery_phrase", "totpsecret", "totp_secret", "otpsecret", "otp_secret", "pin", "pinhash",
+        "pin_hash", "credential", "credentials"
+    }
+    blocked_normalized = {str(key).lower().replace("-", "").replace(" ", "").replace("_", "") for key in blocked}
+    if isinstance(val, dict):
+        out = {}
+        for key, value in val.items():
+            normalized = str(key).lower().replace("-", "").replace(" ", "").replace("_", "")
+            if normalized in blocked_normalized:
+                continue
+            out[key] = _strip_secret_fields(value)
+        return out
+    if isinstance(val, list):
+        return [_strip_secret_fields(item) for item in val]
+    return val
+
 def init_db():
     db = get_db()
     db.executescript("""
@@ -310,6 +335,7 @@ def init_db():
       attempts INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_rate_limit_window ON rate_limit_buckets(window_start);
+    CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
     """)
     # Safe additive migrations for existing persistent Render databases.
     for _table, _column, _definition in (
@@ -324,6 +350,23 @@ def init_db():
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
+    db.execute("ALTER TABLE rate_limit_buckets ENABLE ROW LEVEL SECURITY")
+    db.execute("ALTER TABLE app_migrations ENABLE ROW LEVEL SECURITY")
+    db.execute("REVOKE ALL PRIVILEGES ON TABLE rate_limit_buckets, app_migrations FROM PUBLIC, anon, authenticated")
+    db.execute("GRANT ALL PRIVILEGES ON TABLE rate_limit_buckets, app_migrations TO service_role, postgres")
+    _migration = db.execute("SELECT name FROM app_migrations WHERE name=?", ("sanitize_collection_secrets_v1",)).fetchone()
+    if not _migration:
+        _stored_rows = db.execute("SELECT id,data FROM collections").fetchall()
+        for _stored_row in _stored_rows:
+            try:
+                _original = json.loads(_stored_row["data"])
+                _cleaned = _strip_secret_fields(_original)
+                if _cleaned != _original:
+                    db.execute("UPDATE collections SET data=?, updated_at=? WHERE id=?", (json.dumps(_cleaned), now_iso(), _stored_row["id"]))
+            except Exception:
+                continue
+        db.execute("DELETE FROM collections WHERE collection='cape-oreo-editor-session'")
+        db.execute("INSERT INTO app_migrations (name,applied_at) VALUES (?,?)", ("sanitize_collection_secrets_v1", now_iso()))
     db.execute("DELETE FROM password_resets WHERE expires_at < ?", (time.time(),))
     db.execute("DELETE FROM email_verifications WHERE expires_at < ?", (time.time(),))
     db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
@@ -2030,22 +2073,7 @@ class H(BaseHTTPRequestHandler):
         db.commit(); db.close(); return rid
 
     def _strip_secrets(self, val):
-        # Recursively remove credentials and private tokens before any data reaches a public client.
-        blocked = {"passwordhash", "password_hash", "password", "salt", "passwordsalt", "hashed_password",
-                   "secret", "token", "ownerhash", "owner_hash", "ownerpasscode", "owner_passcode",
-                   "apikey", "api_key", "smtp_pass", "smtppass", "authorization", "jwt_secret", "jwtsecret",
-                   "private_key", "privatekey", "verification_token", "reset_token"}
-        if isinstance(val, list):
-            return [self._strip_secrets(item) for item in val]
-        if not isinstance(val, dict):
-            return val
-        out = {}
-        for key, value in val.items():
-            normalized = str(key).replace("-", "_").replace(" ", "").lower()
-            if normalized in blocked:
-                continue
-            out[key] = self._strip_secrets(value)
-        return out
+        return _strip_secret_fields(val)
 
     def _strip_pii(self, val, is_owner=False, requester_email=None):
         # v12: names, emails, wallet addresses, KYC ID numbers are PII.
