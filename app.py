@@ -442,21 +442,6 @@ def verify_owner_token(token):
     except Exception:
         return False
 
-def verify_token(token):
-    # v12: try active key first, then every stored key + env, so rotation does not kill live sessions.
-    try:
-        email, exp, sig = token.rsplit(".", 2)
-        exp_i = int(exp)
-        if exp_i < time.time():
-            return None
-        for key in _get_signing_keys():
-            expect = hmac.new(key.encode(), f"{email}.{exp}".encode(), hashlib.sha256).hexdigest()
-            if hmac.compare_digest(expect, sig):
-                return email.lower()
-        return None
-    except Exception:
-        return None
-
 def rate_limited(ip, kind, limit, window_s):
     key = (ip, kind); now = time.time()
     lst = [t for t in RATE.get(key, []) if now - t < window_s]
