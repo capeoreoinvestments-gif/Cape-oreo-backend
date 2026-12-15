@@ -743,21 +743,36 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Vary", "Origin")
+    def _security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
-        self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff"); self.send_header("X-Frame-Options", "DENY"); self.send_header("Referrer-Policy", "strict-origin-when-cross-origin"); self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
+        self._security_headers()
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self):
-        self.send_response(204); self._cors(); self.send_header("Content-Length", "0"); self.end_headers()
+        self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
     def _body(self):
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(n) if n else b""
-            return json.loads(raw.decode() or "{}") if raw else {}
-        except Exception:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > 1024 * 1024:
+            raise ValueError("Request body too large")
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
             return {}
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError("Request body must be valid JSON")
+        if not isinstance(value, dict):
+            raise ValueError("Request body must be a JSON object")
+        return value
     def _auth_email(self):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
@@ -847,8 +862,8 @@ class H(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
-        body = self._body() if method in ("POST", "PUT") else {}
         try:
+            body = self._body() if method in ("POST", "PUT") else {}
             # Root - friendly status for visiting backend URL directly (API-only, no homepage)
             if path == "/" and method == "GET":
                 return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})
@@ -1132,7 +1147,7 @@ class H(BaseHTTPRequestHandler):
             # Settings / wallets - owner only, no bypass
             # Owner verify - Editor unlock
             if path == "/api/owner/verify" and method == "POST":
-                if rate_limited(self._ip(), "owner_verify", 5, 900):
+                if rate_limited(self._ip(), "owner_verify", 5, 900) or rate_limited("global-owner", "owner_verify_global", 20, 900):
                     return self._json(429, {"ok": False, "error": "Too many owner verification attempts. Try again in 15 minutes."})
                 _oh = str(body.get("ownerHash","") or "").lower().strip()
                 if not _oh: return self._json(400, {"ok": False, "error": "ownerHash required"})
@@ -1917,8 +1932,11 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
             return self._json(404, {"error": "Not found", "path": path})
+        except ValueError as e:
+            message = str(e)
+            return self._json(413 if "too large" in message.lower() else 400, {"error": message})
         except Exception as e:
-            return self._json(500, {"error": str(e)})
+            return self._json(500, {"error": "Internal server error"})
 
     def _put_collection(self, coll, value, cid=None):
         db = get_db()
