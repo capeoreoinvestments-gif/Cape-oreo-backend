@@ -1284,6 +1284,440 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/resend-verification" and method == "POST":
                 return self._resend_verification(body)
 
+            if path == "/api/auth/resend-verification" and method == "POST":
+                return self._resend_verification(body)
+            # ---- UPGRADE 13: CAPTCHA ----
+            if path == "/api/captcha" and method == "GET":
+                return self._json(200, {"ok": True, **self._captcha_new()})
+            # ---- UPGRADE 3: Deposits list + public wallets + manual confirm ----
+            if path == "/api/deposits" and method == "GET":
+                _em = self._auth_email()
+                if not _em: return self._json(401, {"error": "Login required"})
+                db = get_db(); _rows = db.execute("SELECT id,email,amount,currency,network,tx_hash,status,created_at,credited_at FROM deposits WHERE email=? ORDER BY created_at DESC", (_em,)).fetchall(); db.close()
+                return self._json(200, {"ok": True, "deposits": [dict(r) for r in _rows]})
+            if path == "/api/wallets/public" and method == "GET":
+                if not ENABLE_DEPOSITS: return self._json(200, {"ok": True, "wallets": [], "enabled": False, "note": "Deposits are currently disabled. Do not send funds."})
+                db = get_db(); _w = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-wallets' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
+                _wl = []
+                if _w:
+                    try: _wl = json.loads(_w["data"]).get("value", [])
+                    except Exception: _wl = []
+                return self._json(200, {"ok": True, "wallets": _wl, "note": "Always verify the address in the Editor before sending. Never send to an address from chat or email."})
+            if path == "/api/deposit/confirm" and method == "POST":
+                if not ENABLE_DEPOSITS: return self._json(503, {"error": "Deposit confirmation is disabled until the receiving and settlement workflow is enabled."})
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _did = str(body.get("deposit_id", "") or body.get("id", ""))
+                _tx = str(body.get("tx_hash", "") or "").strip()
+                _note = str(body.get("verification_note", "") or "").strip()
+                if not _did: return self._json(400, {"error": "deposit_id required"})
+                db = get_db()
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    _row = db.execute("SELECT * FROM deposits WHERE id=? FOR UPDATE", (_did,)).fetchone()
+                    if not _row:
+                        db.rollback(); db.close(); return self._json(404, {"error": "Deposit not found"})
+                    if _row["status"] == "Credited":
+                        db.rollback(); db.close(); return self._json(200, {"ok": True, "status": "Credited"})
+                    if _tx and _tx.lower() != str(_row["tx_hash"] or "").lower():
+                        db.rollback(); db.close(); return self._json(400, {"error": "The submitted hash does not match the deposit record."})
+                    if body.get("verified_by_owner") is not True or len(_note) < 12:
+                        db.rollback(); db.close(); return self._json(400, {"error": "Manual owner attestation required. Check the transaction in the relevant explorer first; this server does not independently verify blockchain settlement."})
+                    try: _verified_amount = float(body.get("verified_amount", 0) or 0)
+                    except Exception: _verified_amount = 0
+                    _verified_wallet = str(body.get("verified_wallet", "") or "").strip()
+                    _verified_currency = str(body.get("verified_currency", "") or "").upper().strip()
+                    _verified_network = str(body.get("verified_network", "") or "").upper().strip()
+                    _expected_wallet = str(_row["expected_wallet"] or _configured_deposit_wallet(_row["currency"], _row["network"]) or "").strip()
+                    if abs(_verified_amount - float(_row["amount"])) > 0.000001:
+                        db.rollback(); db.close(); return self._json(400, {"error": "Verified on-chain amount must exactly match the deposit request."})
+                    if not _expected_wallet or _verified_wallet != _expected_wallet:
+                        db.rollback(); db.close(); return self._json(400, {"error": "Verified receiving address must match the configured deposit wallet."})
+                    if _verified_currency != str(_row["currency"] or "").upper() or _verified_network != str(_row["network"] or "").upper():
+                        db.rollback(); db.close(); return self._json(400, {"error": "Verified asset and network must match the deposit request."})
+                    db.execute("UPDATE deposits SET status='Credited', credited_at=?, verification_note=?, verified_by_owner=1 WHERE id=? AND status='Pending'", (now_iso(), _note, _did))
+                    if db.total_changes < 1:
+                        db.rollback(); db.close(); return self._json(409, {"error": "Deposit status changed. Reload and review again."})
+                    add_ledger(_row["email"], "deposit", float(_row["amount"]), f"Deposit {_row['currency']} {_row['network']} - owner verified", tx_hash=_row["tx_hash"], created_by="owner_verified_deposit", db=db)
+                    db.commit()
+                except Exception:
+                    db.rollback(); db.close()
+                    return self._json(500, {"error": "Deposit could not be credited. No ledger update was committed."})
+                db.close()
+                _set_collection_status("cape-oreo-deposits", [_row["tx_hash"], _did], {"status": "Credited", "verified_by_owner": True})
+                _set_collection_status("cape-oreo-transactions", [_row["tx_hash"], _did], {"status": "Completed"})
+                self._audit("owner", "deposit_confirm", _row["email"], f"Owner manually verified deposit {_did}: amount, asset, network, recipient and hash reviewed. Note: {_note[:500]}", self._ip())
+                send_email(_row["email"], "Deposit credited", f"Your deposit of {_row['amount']} {_row['currency']} has been reviewed and credited. Tx: {_row['tx_hash']}")
+                return self._json(200, {"ok": True, "status": "Credited", "balances": compute_balances(_row["email"])})
+            # ---- UPGRADE 4: Withdrawals list ----
+            if path == "/api/withdrawals" and method == "GET":
+                _em = self._auth_email()
+                if not _em: return self._json(401, {"error": "Login required"})
+                db = get_db(); _rows = db.execute("SELECT id,email,amount,currency,wallet_address,status,payout_hash,created_at,decided_at FROM withdrawals WHERE email=? ORDER BY created_at DESC", (_em,)).fetchall(); db.close()
+                return self._json(200, {"ok": True, "withdrawals": [dict(r) for r in _rows]})
+            if path == "/api/withdrawals/all" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _body2 = {"ownerToken": _oh}
+                _ok, _err = self._require_owner(_body2)
+                if not _ok: return self._json(401, _err)
+                _st = query.get("status", [""])[0]
+                # v12: the API status is Paid, not Approved. Map the old filter so the Owner filter is not empty.
+                if _st == "Approved": _st = "Paid"
+                db = get_db()
+                if _st: _rows = db.execute("SELECT * FROM withdrawals WHERE status=? ORDER BY created_at DESC", (_st,)).fetchall()
+                else: _rows = db.execute("SELECT * FROM withdrawals ORDER BY created_at DESC").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "withdrawals": [dict(r) for r in _rows]})
+            # ---- UPGRADE 5: KYC ----
+            if path == "/api/kyc/submit" and method == "POST":
+                return self._json(503, {"error": "Identity verification is disabled. Do not submit identity details or documents until a supported provider and secure privacy controls are enabled."})
+            if path == "/api/kyc/status" and method == "GET":
+                _em = self._auth_email()
+                if not _em: return self._json(401, {"error": "Login required"})
+                db = get_db(); _row = db.execute("SELECT id,status,created_at,decided_at,reason FROM kyc_submissions WHERE email=? ORDER BY created_at DESC LIMIT 1", (_em,)).fetchone(); db.close()
+                return self._json(200, {"ok": True, "kyc": dict(_row) if _row else None})
+            if path == "/api/kyc/list" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                _st = query.get("status", [""])[0]
+                db = get_db()
+                if _st: _rows = db.execute("SELECT id,email,full_name,id_type,dob,country,status,created_at FROM kyc_submissions WHERE status=? ORDER BY created_at DESC", (_st,)).fetchall()
+                else: _rows = db.execute("SELECT id,email,full_name,id_type,dob,country,status,created_at FROM kyc_submissions ORDER BY created_at DESC").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "kyc": [dict(r) for r in _rows]})
+            if path == "/api/kyc/review" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                return self._json(503, {"ok": False, "error": "KYC review is read-only until a provider-backed verification decision and secure evidence flow are integrated. No identity record was changed."})
+            # ---- UPGRADE 6+17: Referral ----
+            if path == "/api/referral/my" and method == "GET":
+                _em = self._auth_email()
+                if not _em: return self._json(401, {"error": "Login required"})
+                db = get_db(); _u = db.execute("SELECT referral_code FROM users WHERE email=?", (_em,)).fetchone(); _cnt = db.execute("SELECT COUNT(*) c FROM users WHERE referred_by=?", (_u["referral_code"] if _u else "",)).fetchone()["c"] if _u else 0; _earn = db.execute("SELECT COALESCE(SUM(amount),0) s FROM referral_earnings WHERE referrer_email=?", (_em,)).fetchone()["s"]; db.close()
+                return self._json(200, {"ok": True, "referral_code": _u["referral_code"] if _u else "", "referral_link": f"{FRONTEND_URL}/?ref={_u['referral_code'] if _u else ''}", "referred_count": _cnt, "total_earnings": float(_earn or 0)})
+            if path == "/api/referral/terms" and method == "GET":
+                return self._json(200, {"ok": True, "version": "1.0", "effective_date": now_iso()[:10], "active": False, "terms": ["The referral programme is currently inactive. Sharing a code does not create a reward or account credit.", "No referral percentage or payment is currently offered.", "Any future programme will have separately published eligibility, rate, timing and dispute terms before it becomes active.", "Self-referral is prohibited. Referral codes are validated to prevent self-referrals."]})
+            if path == "/api/referral/validate" and method == "POST":
+                _code = str(body.get("referral_code","") or body.get("code","")).strip().upper(); _em = str(body.get("email","")).lower().strip()
+                if not _code: return self._json(200, {"ok": True, "valid": True, "message": "No code - proceeding without referral"})
+                db = get_db(); _owner = db.execute("SELECT email FROM users WHERE referral_code=?", (_code,)).fetchone(); db.close()
+                if not _owner: return self._json(200, {"ok": False, "valid": False, "message": "Referral code not found"})
+                if _owner["email"] == _em: return self._json(200, {"ok": False, "valid": False, "message": "Self-referral is not allowed"})
+                # v12: never return the referrer email to anyone who checks a code. Valid/invalid is enough.
+                return self._json(200, {"ok": True, "valid": True, "message": "Referral code is valid"})
+            # ---- UPGRADE 7: Plans ----
+            if path == "/api/plans" and method == "GET":
+                db = get_db(); _rows = db.execute("SELECT name,min_deposit,target_return,duration FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); db.close()
+                return self._json(200, {"ok": True, "plans": [{"name": r["name"]} for r in _rows]})
+            if path == "/api/plans" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _plans = body.get("plans")
+                if not isinstance(_plans, list): return self._json(400, {"error": "plans list required"})
+                db = get_db(); db.execute("DELETE FROM plans"); 
+                for _p in _plans:
+                    db.execute("INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)", ("plan-" + secrets.token_hex(4), str(_p.get("name","")), float(_p.get("min_deposit",0) or 0), str(_p.get("target_return","")), str(_p.get("duration","")), now_iso()))
+                db.commit(); db.close(); self._audit("owner", "plans_update", "", f"Updated {len(_plans)} plans", self._ip())
+                return self._json(200, {"ok": True, "count": len(_plans)})
+            # ---- UPGRADE 8: Market status handled above (before generic market handler) ----
+            # ---- UPGRADE 9: Admin ----
+            if path == "/api/admin/overview" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                db = get_db(); _u = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]; _p = db.execute("SELECT COUNT(*) c FROM users WHERE status='Pending'").fetchone()["c"]; _dep = db.execute("SELECT COALESCE(SUM(amount),0) s FROM deposits WHERE status='Credited'").fetchone()["s"]; _wd = db.execute("SELECT COUNT(*) c FROM withdrawals WHERE status='Pending'").fetchone()["c"]; _k = db.execute("SELECT COUNT(*) c FROM kyc_submissions WHERE status='Pending'").fetchone()["c"]; _t = db.execute("SELECT COUNT(*) c FROM contact_tickets WHERE status='Open'").fetchone()["c"]; db.close()
+                return self._json(200, {"ok": True, "overview": {"users": _u, "pending_users": _p, "total_deposits_credited": float(_dep or 0), "pending_withdrawals": _wd, "pending_kyc": _k, "open_tickets": _t}})
+            if path == "/api/admin/users" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                _q = (query.get("q", [""])[0] or "").lower(); _st = query.get("status", [""])[0]; _pl = query.get("plan", [""])[0]
+                db = get_db()
+                _sql = "SELECT email,name,plan,status,email_verified,referral_code,created_at FROM users WHERE 1=1"; _args = []
+                if _q: _sql += " AND (LOWER(email) LIKE ? OR LOWER(name) LIKE ?)"; _args += [f"%{_q}%", f"%{_q}%"]
+                if _st: _sql += " AND status=?"; _args.append(_st)
+                if _pl: _sql += " AND plan=?"; _args.append(_pl)
+                _sql += " ORDER BY created_at DESC LIMIT 200"
+                _rows = db.execute(_sql, _args).fetchall()
+                _user_items = []
+                for _r in _rows:
+                    _user = dict(_r)
+                    # Include the same ledger-derived balance shown to the account owner.
+                    # Reuse this connection and include pending-withdrawal reserves.
+                    _user["balances"] = compute_balances(_user["email"], db=db)
+                    _user_items.append(_user)
+                db.close()
+                return self._json(200, {"ok": True, "users": _user_items, "count": len(_user_items)})
+            if path == "/api/admin/audit" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                db = get_db()
+                _rows = db.execute("SELECT actor,action,target,detail,ip,created_at FROM audit_log ORDER BY created_at DESC LIMIT 200").fetchall()
+                _failed = db.execute("SELECT email,ip,created_at FROM failed_logins ORDER BY created_at DESC LIMIT 50").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "audit": [dict(r) for r in _rows], "failed_logins": [dict(r) for r in _failed]})
+            if path == "/api/admin/export" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                _kind = query.get("kind", ["users"])[0]
+                db = get_db()
+                if _kind == "deposits": _rows = db.execute("SELECT email,amount,currency,network,tx_hash,status,created_at FROM deposits ORDER BY created_at DESC").fetchall(); _hdr = "email,amount,currency,network,tx_hash,status,created_at"
+                elif _kind == "withdrawals": _rows = db.execute("SELECT email,amount,currency,wallet_address,status,payout_hash,created_at FROM withdrawals ORDER BY created_at DESC").fetchall(); _hdr = "email,amount,currency,wallet_address,status,payout_hash,created_at"
+                else: _rows = db.execute("SELECT email,name,plan,status,email_verified,referral_code,created_at FROM users ORDER BY created_at DESC").fetchall(); _hdr = "email,name,plan,status,email_verified,referral_code,created_at"
+                db.close()
+                _lines = [_hdr]
+                for _r in _rows: _lines.append(",".join([str(_r[k] if _r[k] is not None else "") for k in _hdr.split(",")]))
+                self._audit("owner", "export", _kind, f"Exported {len(_rows)} rows", self._ip())
+                return self._json(200, {"ok": True, "kind": _kind, "csv": "\n".join(_lines), "count": len(_rows)})
+            # ---- UPGRADE 10+18: Tickets ----
+            if path == "/api/tickets" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                _st = query.get("status", [""])[0]
+                db = get_db()
+                if _st: _rows = db.execute("SELECT * FROM contact_tickets WHERE status=? ORDER BY created_at DESC", (_st,)).fetchall()
+                else: _rows = db.execute("SELECT * FROM contact_tickets ORDER BY created_at DESC").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "tickets": [dict(r) for r in _rows]})
+            if path == "/api/tickets/my" and method == "GET":
+                _em = self._auth_email()
+                if not _em: return self._json(401, {"error": "Login required"})
+                db = get_db(); _rows = db.execute("SELECT id,name,email,message,status,created_at FROM contact_tickets WHERE email=? ORDER BY created_at DESC", (_em,)).fetchall(); db.close()
+                return self._json(200, {"ok": True, "tickets": [dict(r) for r in _rows]})
+            if path.startswith("/api/tickets/") and path.endswith("/reply") and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _tid = path.split("/")[3]; _msg = str(body.get("message","")).strip()
+                if not _msg: return self._json(400, {"error": "message required"})
+                db = get_db(); _t = db.execute("SELECT * FROM contact_tickets WHERE id=?", (_tid,)).fetchone(); db.close()
+                if not _t: return self._json(404, {"error": "Ticket not found"})
+                db = get_db(); db.execute("INSERT INTO support_replies (id,ticket_id,author,message,created_at) VALUES (?,?,?,?,?)", ("rep-" + secrets.token_hex(8), _tid, "owner", _msg, now_iso())); db.execute("UPDATE contact_tickets SET status='Answered' WHERE id=?", (_tid,)); db.commit(); db.close()
+                send_email(_t["email"], f"Reply to your Cape Oreo ticket {_tid}", _msg)
+                self._audit("owner", "ticket_reply", _tid, "Replied to ticket", self._ip())
+                return self._json(200, {"ok": True})
+            if path.startswith("/api/tickets/") and path.endswith("/status") and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _tid = path.split("/")[3]; _st = str(body.get("status",""))
+                if _st not in ("Open","Answered","Closed"): return self._json(400, {"error": "status Open/Answered/Closed required"})
+                db = get_db(); db.execute("UPDATE contact_tickets SET status=? WHERE id=?", (_st, _tid)); db.commit(); db.close()
+                self._audit("owner", "ticket_status", _tid, f"Status {_st}", self._ip())
+                return self._json(200, {"ok": True, "status": _st})
+            # Editor publish is handled by the canonical owner-editor handler above.
+            if path == "/api/editor/versions" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                db = get_db(); _rows = db.execute("SELECT version,note,created_at,created_by FROM editor_versions ORDER BY version DESC").fetchall(); db.close()
+                return self._json(200, {"ok": True, "versions": [dict(r) for r in _rows]})
+            if path == "/api/editor/rollback" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _ver = body.get("version")
+                try: _ver = int(_ver)
+                except Exception: return self._json(400, {"error": "version number required"})
+                db = get_db(); _row = db.execute("SELECT snapshot FROM editor_versions WHERE version=?", (_ver,)).fetchone(); db.close()
+                if not _row: return self._json(404, {"error": "Version not found"})
+                _snap = json.loads(_row["snapshot"])
+                # v12: rollback must write the SAME record the site reads. The site reads cape-oreo-editor-settings.
+                # Writing only backend-config left the homepage unchanged.
+                self._put_collection("cape-oreo-editor-settings", {"value": _snap, "savedAt": now_iso(), "rolled_back_from": _ver})
+                self._put_collection("cape-oreo-backend-config", {"value": _snap, "savedAt": now_iso(), "rolled_back_from": _ver})
+                db = get_db(); _maxv = db.execute("SELECT COALESCE(MAX(version),0) mv FROM editor_versions").fetchone()["mv"]; db.commit(); db.close()
+                db = get_db(); db.execute("INSERT INTO editor_versions (version, snapshot, note, created_at) VALUES (?,?,?,?)", (int(_maxv)+1, json.dumps(_snap), f"Rollback to v{_ver}", now_iso())); db.commit(); db.close()
+                self._audit("owner", "editor_rollback", f"v{_ver}", "Rolled back editor", self._ip())
+                return self._json(200, {"ok": True, "version": _ver, "snapshot": _snap})
+            if path == "/api/editor/preview" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                # v12: preview must read the same record the site reads (editor-settings), not the old backend-config copy.
+                db = get_db(); _cfg = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _ver = db.execute("SELECT version,created_at FROM editor_versions ORDER BY version DESC LIMIT 1").fetchone(); db.close()
+                _pub = {}
+                if _cfg:
+                    try: _pub = json.loads(_cfg["data"]).get("value", {})
+                    except Exception: _pub = {}
+                return self._json(200, {"ok": True, "published": _pub, "latest_version": dict(_ver) if _ver else None, "preview_note": "Preview shows the last published snapshot. Drafts are not live until you Publish."})
+            # ---- UPGRADE 12: Legal ----
+            if path == "/api/legal" and method == "GET":
+                db = get_db(); _rows = db.execute("SELECT type,version,title,content,effective_date FROM legal_versions ORDER BY type").fetchall(); db.close()
+                return self._json(200, {"ok": True, "legal": [dict(r) for r in _rows]})
+            if path.startswith("/api/legal/") and method == "GET":
+                _t = path.split("/")[-1]
+                db = get_db(); _row = db.execute("SELECT type,version,title,content,effective_date FROM legal_versions WHERE type=?", (_t,)).fetchone(); db.close()
+                if not _row: return self._json(404, {"error": "Legal page not found"})
+                return self._json(200, {"ok": True, "legal": dict(_row)})
+            if path == "/api/legal" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _t = str(body.get("type","")); _ver = str(body.get("version","")); _ti = str(body.get("title","")); _co = str(body.get("content","")); _ed = str(body.get("effective_date","") or now_iso()[:10])
+                if _t not in ("terms","privacy","risk") or not _ver or not _co: return self._json(400, {"error": "type terms/privacy/risk, version and content required"})
+                db = get_db(); db.execute("INSERT INTO legal_versions (type,version,title,content,effective_date,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT (type) DO UPDATE SET version=EXCLUDED.version, title=EXCLUDED.title, content=EXCLUDED.content, effective_date=EXCLUDED.effective_date, created_at=EXCLUDED.created_at", (_t, _ver, _ti, _co, _ed, now_iso())); db.commit(); db.close()
+                self._audit("owner", "legal_update", _t, f"Legal {_t} v{_ver}", self._ip())
+                return self._json(200, {"ok": True, "type": _t, "version": _ver})
+            # ---- UPGRADE 13+19: Secret rotation + security ----
+            if path == "/api/security/rotate" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _new = secrets.token_hex(32)
+                db = get_db(); db.execute("UPDATE signing_keys SET active=0"); db.execute("INSERT INTO signing_keys (id,secret,active,created_at) VALUES (?,?,1,?)", ("key-" + secrets.token_hex(8), _new, now_iso())); db.commit(); db.close()
+                self._audit("owner", "secret_rotate", "", "Signing key rotated - old tokens remain valid until expiry", self._ip())
+                return self._json(200, {"ok": True, "message": "Signing key rotated. Tokens signed with previous keys are no longer accepted; existing user sessions are invalidated and users must sign in again."})
+            # ---- UPGRADE 18: Status + FAQ ----
+            if path == "/api/status" and method == "GET":
+                # v12: health is public, so it must not leak user counts or any aggregate that reveals business size.
+                return self._json(200, {"ok": True, "status": "ok", "timestamp": now_iso(), "sla": "Support first response within 24 hours on business days. Deposits, withdrawals and identity verification are currently disabled. Do not send funds or upload identity documents."})
+            if path == "/api/faq" and method == "GET":
+                _faqs = [
+                    {"q": "How do I register?", "a": "Click Register, enter your name, email and password of at least 8 characters, accept the Terms and Risk Disclosure, and confirm that you are 18 or older. A verification email will be sent. Account access may also require operator approval."},
+                    {"q": "Are deposits enabled?", "a": "No. Deposits are currently disabled. Do not send cryptocurrency or other funds to any wallet address claiming to belong to this service. Deposit requests cannot be accepted or credited."},
+                    {"q": "Are withdrawals enabled?", "a": "No. Withdrawals are currently disabled and no payout integration is connected. Do not rely on the dashboard to initiate or expect a payout. Contact Support about an existing account record."},
+                    {"q": "Is identity verification available?", "a": "No. Identity verification is currently disabled. Do not submit a passport, national ID, driver's licence, date of birth or identity documents through this website."},
+                    {"q": "How does referral work?", "a": "Referral codes can be checked, but the referral rewards programme is inactive. No reward percentage, commission or account credit is currently offered."},
+                    {"q": "Are returns guaranteed?", "a": "No. No return is promised. The website does not execute trades or manage an investment portfolio. Review the written Terms and Risk Disclosure before using the market information or account tools."},
+                    {"q": "How do I contact support?", "a": "Use the Contact form or Support tab to open a ticket. You will receive a ticket reference and can review replies through the Help & Account Hub. Email notifications depend on the support mail service."},
+                    {"q": "What if I already sent funds?", "a": "Deposits are disabled. Do not send additional funds. Contact Support about an existing transfer and share only a public transaction reference if requested. Never share private keys, recovery phrases or passwords."},
+                ]
+                _qq = (query.get("q", [""])[0] or "").lower()
+                if _qq: _faqs = [f for f in _faqs if _qq in (f["q"] + f["a"]).lower()]
+                return self._json(200, {"ok": True, "faqs": _faqs})
+            # ---- UPGRADE 20: Analytics + Uptime ----
+            if path == "/api/analytics/event" and method == "POST":
+                _ev = str(body.get("event","") or "page_view")[:80]; _pg = str(body.get("page","") or "/")[:120]
+                _anon = hashlib.sha256((self._ip() + "|" + now_iso()[:10]).encode()).hexdigest()[:16]
+                db = get_db(); db.execute("INSERT INTO analytics_events (id,event,page,anon_id,created_at) VALUES (?,?,?,?,?)", ("an-" + secrets.token_hex(8), _ev, _pg, _anon, now_iso())); db.commit(); db.close()
+                return self._json(200, {"ok": True})
+            if path == "/api/analytics/summary" and method == "GET":
+                _oh = self.headers.get("X-Owner-Token", "")
+                _ok, _err = self._require_owner({"ownerToken": _oh})
+                if not _ok: return self._json(401, _err)
+                db = get_db(); _by_ev = db.execute("SELECT event, COUNT(*) c FROM analytics_events GROUP BY event ORDER BY c DESC").fetchall(); _by_pg = db.execute("SELECT page, COUNT(*) c FROM analytics_events GROUP BY page ORDER BY c DESC LIMIT 20").fetchall(); _total = db.execute("SELECT COUNT(*) c FROM analytics_events").fetchone()["c"]; db.close()
+                return self._json(200, {"ok": True, "total_events": _total, "by_event": [dict(r) for r in _by_ev], "by_page": [dict(r) for r in _by_pg], "privacy": "Anonymous, cookie-free, no PII, no IP stored. Anon ID is a daily hash, not a user ID."})
+            if path == "/api/uptime" and method == "GET":
+                _t0 = time.time()
+                db = get_db(); _rows = db.execute("SELECT status,latency_ms,created_at FROM uptime_checks ORDER BY created_at DESC LIMIT 20").fetchall(); db.close()
+                _lat = round((time.time() - _t0) * 1000, 2)
+                db = get_db(); db.execute("INSERT INTO uptime_checks (id,status,latency_ms,created_at) VALUES (?,?,?,?)", ("up-" + secrets.token_hex(8), "ok", _lat, now_iso())); db.commit(); db.close()
+                return self._json(200, {"ok": True, "status": "ok", "latency_ms": _lat, "checks": [dict(r) for r in _rows], "timestamp": now_iso()})
+            # ---- Admin adjust (owner balance adjustment) ----
+            # Owner Portal -> Adjust Balance. Adds a ledger entry; balances are
+            # always computed from the ledger (compute_balances).
+            # type admin_credit adds to deposits, admin_pnl adds to profit.
+            # Negative amount = correction. Returns fresh balances.
+            if path == "/api/admin/adjust" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _em = str(body.get("email", "") or "").lower().strip()
+                _tp = str(body.get("type", "") or "").strip()
+                try: _amt = float(body.get("amount", 0) or 0)
+                except Exception: return self._json(400, {"error": "Valid amount required"})
+                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                if _tp not in ("admin_credit", "admin_pnl"): return self._json(400, {"error": "type must be admin_credit or admin_pnl"})
+                if _amt == 0: return self._json(400, {"error": "Amount must be non-zero"})
+                db = get_db(); _u = db.execute("SELECT id FROM users WHERE email=?", (_em,)).fetchone(); db.close()
+                if not _u: return self._json(404, {"error": "User not found"})
+                _nt = str(body.get("note", "") or "Owner balance adjustment")
+                add_ledger(_em, _tp, _amt, _nt, "", "owner")
+                try: self._audit("owner", "admin_adjust", _em, f"{_tp} {_amt} note={_nt}", self._ip())
+                except Exception: pass
+                _bal = compute_balances(_em)
+                return self._json(200, {"ok": True, "balances": _bal})
+            # ---- Account delete (user deletes own account) ----
+            # Account deletion always requires an unexpired Bearer token whose
+            # subject exactly matches the account email in the request body.
+            # Deletes the user and all of their rows (ledger, deposits,
+            # withdrawals, tickets + replies, KYC, referrals, resets,
+            # verifications, failed logins, and their collection rows).
+            if path == "/api/account/delete" and method == "POST":
+                _em = str(body.get("email", "") or "").lower().strip()
+                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                _tok_email = self._auth_email()
+                if _tok_email is None:
+                    return self._json(401, {"error": "A valid login token is required to delete an account"})
+                if _tok_email != _em:
+                    return self._json(403, {"error": "Token does not match this account"})
+                db = get_db()
+                _u = db.execute("SELECT id FROM users WHERE email=?", (_em,)).fetchone()
+                if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                _tids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (_em,)).fetchall()]
+                for _tid in _tids:
+                    db.execute("DELETE FROM support_replies WHERE ticket_id=?", (_tid,))
+                db.execute("DELETE FROM users WHERE email=?", (_em,))
+                db.execute("DELETE FROM ledger_entries WHERE email=?", (_em,))
+                db.execute("DELETE FROM deposits WHERE email=?", (_em,))
+                db.execute("DELETE FROM withdrawals WHERE email=?", (_em,))
+                db.execute("DELETE FROM contact_tickets WHERE email=?", (_em,))
+                db.execute("DELETE FROM kyc_submissions WHERE email=?", (_em,))
+                db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (_em, _em))
+                db.execute("DELETE FROM password_resets WHERE email=?", (_em,))
+                db.execute("DELETE FROM email_verifications WHERE email=?", (_em,))
+                db.execute("DELETE FROM failed_logins WHERE email=?", (_em,))
+                try:
+                    _rows = db.execute("SELECT id, data FROM collections").fetchall()
+                    for _r in _rows:
+                        try:
+                            _v = json.loads(_r["data"])
+                            _val = _v.get("value", _v) if isinstance(_v, dict) else {}
+                            if isinstance(_val, dict) and str(_val.get("email", "") or "").lower() == _em:
+                                db.execute("DELETE FROM collections WHERE id=?", (_r["id"],))
+                        except Exception: pass
+                except Exception: pass
+                db.commit(); db.close()
+                try: self._audit(_em, "account_delete", _em, "User deleted own account", self._ip())
+                except Exception: pass
+                return self._json(200, {"ok": True})
+            # ---- Logout ----
+            # Frontend calls this on logout via plain fetch (no token, no body)
+            # and ignores the result. Auth is Bearer-token based, so there is
+            # no server session to destroy; the frontend clears its own token.
+            if path == "/api/logout" and method == "POST":
+                return self._json(200, {"ok": True})
+            # ---- Profile update (settings page) ----
+            # Frontend sends {name, current_password, new_password} via An()
+            # which attaches the Bearer token when logged in. Identify the user
+            # from the token (normal path). Fallback: email in the body + a
+            # correct current_password (safe: requires knowing the password).
+            # Name-only update skips the password check. Password change
+            # requires the current password to match.
+            if path == "/api/profile/update" and method == "POST":
+                _em = self._auth_email()
+                if _em is None:
+                    return self._json(401, {"error": "Login required"})
+                _nm = str(body.get("name", "") or "").strip()
+                _cur = str(body.get("current_password", "") or "")
+                _new = str(body.get("new_password", "") or "")
+                if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
+                if _new and len(_new) < 8: return self._json(400, {"error": "New password must be at least 8 characters"})
+                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
+                if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                if _new:
+                    if not _cur or not verify_password(_cur, _u["password_hash"]):
+                        db.close(); return self._json(401, {"error": "Current password is incorrect"})
+                    db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
+                if _nm:
+                    db.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_nm, now_iso(), _em))
+                db.commit()
+                _u2 = db.execute("SELECT email, name, plan, status, email_verified, referral_code FROM users WHERE email=?", (_em,)).fetchone()
+                db.close()
+                try: self._audit(_em, "profile_update", _em, "Profile updated", self._ip())
+                except Exception: pass
+                return self._json(200, {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}})
+            # ---- Resend verification (alias) ----
+            # Same behaviour as /api/auth/resend-verification. Some clients
+            # call the shorter path; both must work.
+            if path == "/api/resend-verification" and method == "POST":
+                _em = str(body.get("email","")).lower().strip()
+                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
+                if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
+                if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
+                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
+                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
+                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
             # Generic collections
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
