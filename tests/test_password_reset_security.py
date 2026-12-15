@@ -70,6 +70,9 @@ class PasswordResetSecurityTests(unittest.TestCase):
         consume = [call for call in db.calls if "DELETE FROM password_resets" in call[0] and "RETURNING email" in call[0]]
         self.assertEqual(len(consume), 1)
         self.assertIn("expires_at>=", consume[0][0])
+        self.assertIn("token IN (?,?)", consume[0][0])
+        self.assertEqual(consume[0][1][0], backend.token_digest("one-time-token"))
+        self.assertEqual(consume[0][1][1], "one-time-token")
         self.assertTrue(db.committed)
         self.assertTrue(db.closed)
         self.assertEqual(request.cleared_email, "member@example.com")

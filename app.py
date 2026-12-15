@@ -32,6 +32,7 @@ Env vars (set on Render, never in frontend):
 """
 import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
 import psycopg
+from argon2 import PasswordHasher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
@@ -156,7 +157,7 @@ def _set_collection_status(coll, ref_keys, status_updates):
         pass
 
 MARKET_CACHE = {}  # key -> (expires_at, json)
-RATE = {}  # (ip, kind) -> [timestamps]
+RATE_CLEANUP_LAST = 0  # bounded periodic cleanup of persistent PostgreSQL buckets
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -297,6 +298,11 @@ def init_db():
     CREATE TABLE IF NOT EXISTS signing_keys (
       id TEXT PRIMARY KEY, secret TEXT, active INTEGER DEFAULT 1, created_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      key_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, window_start DOUBLE PRECISION NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limit_window ON rate_limit_buckets(window_start);
     CREATE INDEX IF NOT EXISTS idx_kyc_email ON kyc_submissions(email);
     CREATE INDEX IF NOT EXISTS idx_kyc_status ON kyc_submissions(status);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
@@ -347,8 +353,10 @@ def init_db():
         pass
     db.close()
 
-# --- Passwords: PBKDF2, per-user salt ---
+# --- Passwords: Argon2id with one-way upgrade from legacy PBKDF2 ---
 PASSWORD_MIN_LENGTH = 12
+PASSWORD_MAX_LENGTH = 256
+PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, hash_len=32, salt_len=16)
 
 def valid_account_email(value):
     """Return whether an account email has a basic valid shape."""
@@ -356,22 +364,44 @@ def valid_account_email(value):
     return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email))
 
 
-
 def password_meets_minimum(password):
-    return isinstance(password, str) and len(password) >= PASSWORD_MIN_LENGTH
+    return isinstance(password, str) and PASSWORD_MIN_LENGTH <= len(password) <= PASSWORD_MAX_LENGTH
+
 
 def hash_password(pw):
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000)
-    return f"pbkdf2$200000${salt}${dk.hex()}"
+    if not isinstance(pw, str) or len(pw) > PASSWORD_MAX_LENGTH:
+        raise ValueError("Password length is invalid")
+    return PASSWORD_HASHER.hash(pw)
+
 
 def verify_password(pw, stored):
+    if not isinstance(pw, str) or len(pw) > PASSWORD_MAX_LENGTH or not isinstance(stored, str):
+        return False
     try:
-        _, iters, salt, hexdk = stored.split("$")
-        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters))
+        if stored.startswith("$argon2id$"):
+            return bool(PASSWORD_HASHER.verify(stored, pw))
+        prefix, iters, salt, hexdk = stored.split("$")
+        iterations = int(iters)
+        if prefix != "pbkdf2" or iterations < 100_000 or iterations > 2_000_000:
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), iterations)
         return hmac.compare_digest(dk.hex(), hexdk)
     except Exception:
         return False
+
+
+def password_hash_needs_upgrade(stored):
+    if not isinstance(stored, str) or not stored.startswith("$argon2id$"):
+        return True
+    try:
+        return PASSWORD_HASHER.check_needs_rehash(stored)
+    except Exception:
+        return True
+
+
+def token_digest(token):
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
 
 # --- User sessions: HMAC signed, 7 day expiry, per-account revocation version ---
 def make_token(email, session_version=0):
@@ -455,10 +485,45 @@ def verify_owner_token(token):
         return False
 
 def rate_limited(ip, kind, limit, window_s):
-    key = (ip, kind); now = time.time()
-    lst = [t for t in RATE.get(key, []) if now - t < window_s]
-    lst.append(now); RATE[key] = lst
-    return len(lst) > limit
+    """Persistent, fail-closed per-operation limits; only an HMAC fingerprint is stored."""
+    global RATE_CLEANUP_LAST
+    if not JWT_SECRET:
+        return True
+    now = time.time()
+    key_hash = hmac.new(JWT_SECRET.encode(), f"{kind}|{ip}".encode(), hashlib.sha256).hexdigest()
+    db = None
+    try:
+        db = get_db()
+        row = db.execute(
+            """INSERT INTO rate_limit_buckets (key_hash, scope, window_start, attempts)
+               VALUES (?, ?, ?, 1)
+               ON CONFLICT (key_hash) DO UPDATE SET
+                 scope=EXCLUDED.scope,
+                 window_start=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                                   THEN EXCLUDED.window_start ELSE rate_limit_buckets.window_start END,
+                 attempts=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                               THEN 1 ELSE rate_limit_buckets.attempts + 1 END
+               RETURNING attempts""",
+            (key_hash, str(kind), now, window_s, window_s)
+        ).fetchone()
+        if now - RATE_CLEANUP_LAST > 3600:
+            db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (now - 86400,))
+            RATE_CLEANUP_LAST = now
+        db.commit()
+        return int(row["attempts"] if row else limit + 1) > limit
+    except Exception:
+        try:
+            if db:
+                db.rollback()
+        except Exception:
+            pass
+        return True
+    finally:
+        try:
+            if db:
+                db.close()
+        except Exception:
+            pass
 
 # --- Ledger is truth ---
 def compute_balances(email, db=None):
@@ -1957,7 +2022,7 @@ class H(BaseHTTPRequestHandler):
                 _cur = str(body.get("current_password", "") or "")
                 _new = str(body.get("new_password", "") or "")
                 if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and not password_meets_minimum(_new): return self._json(400, {"error": f"New password must be at least {PASSWORD_MIN_LENGTH} characters"})
+                if _new and not password_meets_minimum(_new): return self._json(400, {"error": f"New password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
                 if _new:
@@ -2192,7 +2257,7 @@ class H(BaseHTTPRequestHandler):
         if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw): return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
         if len(name) < 2: return self._json(400, {"error": "Name required"})
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
         if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
         # Anti-self-referral: referral code must not belong to the same email
         _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
@@ -2212,8 +2277,8 @@ class H(BaseHTTPRequestHandler):
         db.commit(); db.close()
         # Verification email
         token = secrets.token_urlsafe(32); exp = time.time()+24*3600
-        db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso())); db.commit(); db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso())); db.commit(); db.close()
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nNo return is promised. Review the written terms and risk disclosure before making a decision.")
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
@@ -2239,6 +2304,22 @@ class H(BaseHTTPRequestHandler):
                 self._audit(email, "login_failed", email, "Failed login", ip)
             except Exception: pass
             return self._json(401, {"error": "Incorrect email or password"})
+        # Upgrade legacy PBKDF2 verifiers to Argon2id after a successful login.
+        # A conditional update prevents overwriting a concurrent password change.
+        try:
+            if password_hash_needs_upgrade(row["password_hash"]):
+                db_upgrade = get_db()
+                db_upgrade.execute(
+                    "UPDATE users SET password_hash=?, updated_at=? WHERE email=? AND password_hash=?",
+                    (hash_password(pw), now_iso(), email, row["password_hash"])
+                )
+                db_upgrade.commit()
+                db_upgrade.close()
+        except Exception:
+            try:
+                db_upgrade.close()
+            except Exception:
+                pass
         self._clear_failed_logins(email)
         if not bool(row["email_verified"]):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
@@ -2264,10 +2345,10 @@ class H(BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(32)
         exp = time.time() + 24 * 3600
         db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
-        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso()))
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso()))
         db.commit()
         db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.")
         if not sent.get("email_sent"):
             return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
@@ -2278,7 +2359,7 @@ class H(BaseHTTPRequestHandler):
         # Also accept ?token= in query via body token only - frontend sends token
         if not token: return self._json(400, {"error": "Token required"})
         db = get_db()
-        row = db.execute("DELETE FROM email_verifications WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        row = db.execute("DELETE FROM email_verifications WHERE token IN (?,?) AND expires_at>=? RETURNING email", (token_digest(token), token, time.time())).fetchone()
         if not row:
             db.close()
             return self._json(400, {"error": "Invalid or expired token"})
@@ -2298,8 +2379,8 @@ class H(BaseHTTPRequestHandler):
         # Always return ok to avoid leaking which emails exist
         if exists:
             token = secrets.token_urlsafe(32); exp = time.time()+3600
-            db = get_db(); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?) ON CONFLICT (token) DO UPDATE SET email=EXCLUDED.email, expires_at=EXCLUDED.expires_at, created_at=EXCLUDED.created_at", (email, token, exp, now_iso())); db.commit(); db.close()
-            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html?token={urllib.parse.quote(token)}"
+            db = get_db(); db.execute("DELETE FROM password_resets WHERE email=?", (email,)); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso())); db.commit(); db.close()
+            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html#token={urllib.parse.quote(token)}"
             mail_result = send_email(
                 email,
                 "Reset your Cape Oreo password",
@@ -2312,7 +2393,7 @@ class H(BaseHTTPRequestHandler):
                     str(mail_result.get("reason", "unspecified"))[:400]
                 ), flush=True)
                 db = get_db()
-                db.execute("DELETE FROM password_resets WHERE token=?", (token,))
+                db.execute("DELETE FROM password_resets WHERE token IN (?,?)", (token_digest(token), token))
                 db.commit()
                 db.close()
             else:
@@ -2327,10 +2408,10 @@ class H(BaseHTTPRequestHandler):
             return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
         token = str(body.get("token","")); pw = str(body.get("password",""))
         if not token: return self._json(400, {"error": "Password reset token required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
         # Consume the reset token atomically to prevent concurrent replay.
         db = get_db()
-        row = db.execute("DELETE FROM password_resets WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        row = db.execute("DELETE FROM password_resets WHERE token IN (?,?) AND expires_at>=? RETURNING email", (token_digest(token), token, time.time())).fetchone()
         if not row:
             db.close()
             return self._json(400, {"error": "Invalid or expired token"})
