@@ -350,6 +350,13 @@ def init_db():
 # --- Passwords: PBKDF2, per-user salt ---
 PASSWORD_MIN_LENGTH = 12
 
+def valid_account_email(value):
+    """Return whether an account email has a basic valid shape."""
+    email = str(value or "").strip()
+    return bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email))
+
+
+
 def password_meets_minimum(password):
     return isinstance(password, str) and len(password) >= PASSWORD_MIN_LENGTH
 
@@ -1257,7 +1264,7 @@ class H(BaseHTTPRequestHandler):
                 if not ok: return self._json(401, err)
                 email = str(body.get("email","")).lower().strip()
                 confirmation = str(body.get("confirmEmail","")).lower().strip()
-                if not re.match(r"\\S+@\\S+\\.\\S+", email): return self._json(400, {"error": "Valid email required"})
+                if not valid_account_email(email): return self._json(400, {"error": "Valid email required"})
                 if confirmation != email: return self._json(400, {"error": "Type the exact account email to confirm permanent deletion"})
                 db = get_db()
                 user = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
@@ -1893,7 +1900,7 @@ class H(BaseHTTPRequestHandler):
             # verifications, failed logins, and their collection rows).
             if path == "/api/account/delete" and method == "POST":
                 _em = str(body.get("email", "") or "").lower().strip()
-                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
+                if not valid_account_email(_em): return self._json(400, {"error": "Valid email required"})
                 _tok_email = self._auth_email()
                 if _tok_email is None:
                     return self._json(401, {"error": "A valid login token is required to delete an account"})
