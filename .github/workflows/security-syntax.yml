@@ -4,11 +4,15 @@ on:
   pull_request:
     paths:
       - "app.py"
+      - "requirements.txt"
+      - "tests/**"
       - ".github/workflows/security-syntax.yml"
   push:
     branches: ["main", "security-hardening-2026-12"]
     paths:
       - "app.py"
+      - "requirements.txt"
+      - "tests/**"
       - ".github/workflows/security-syntax.yml"
 
 jobs:
