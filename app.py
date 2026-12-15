@@ -6,7 +6,7 @@ Deploy on Render as a Python Web Service, Start Command: python backend/app.py
 FIXES vs old file:
 - ONE canonical backend. Frontend "actions" calls translate to /api/collection/* here.
 - No hardcoded owner passcode. Owner auth requires OWNER_HASH or OWNER_PASSCODE env. No default.
-- Passwords: PBKDF2-HMAC-SHA256 with per-user salt, never unsalted SHA-256, never in localStorage.
+- Passwords: Argon2id with legacy PBKDF2 verification and automatic upgrade; never store passwords in browser storage.
 - Ledger is truth: balances are COMPUTED from ledger_entries. Direct balance writes are rejected.
 - No settings-without-ownerHash bypass. /api/settings and /api/wallets require owner.
 - Rate limiting on login/register. CORS allowlist. No secrets in frontend.
@@ -30,7 +30,8 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
+from argon2 import PasswordHasher
 import psycopg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
@@ -156,7 +157,9 @@ def _set_collection_status(coll, ref_keys, status_updates):
         pass
 
 MARKET_CACHE = {}  # key -> (expires_at, json)
-RATE = {}  # (ip, kind) -> [timestamps]
+RATE_CLEANUP_LAST = 0
+MAX_BODY_BYTES = 5 * 1024 * 1024
+PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, hash_len=32, salt_len=16)  # (ip, kind) -> [timestamps]
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -223,7 +226,7 @@ def init_db():
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
       status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
-      created_at TEXT, updated_at TEXT
+      created_at TEXT, updated_at TEXT, auth_version INTEGER DEFAULT 2
     );
     CREATE TABLE IF NOT EXISTS ledger_entries (
       id TEXT PRIMARY KEY, email TEXT NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL,
@@ -302,6 +305,11 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
     CREATE INDEX IF NOT EXISTS idx_analytics_event ON analytics_events(event);
     CREATE INDEX IF NOT EXISTS idx_failed_email ON failed_logins(email);
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      key_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, window_start DOUBLE PRECISION NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limit_window ON rate_limit_buckets(window_start);
     """)
     # Safe additive migrations for existing persistent Render databases.
     for _table, _column, _definition in (
@@ -311,10 +319,15 @@ def init_db():
         ("withdrawals", "network", "TEXT"),
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
+        ("users", "auth_version", "INTEGER DEFAULT 2"),
     ):
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
+    db.execute("DELETE FROM password_resets WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM email_verifications WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (time.time() - 86400,))
     db.commit()
     # Seed plans + legal once (idempotent)
     try:
@@ -346,50 +359,112 @@ def init_db():
         pass
     db.close()
 
-# --- Passwords: PBKDF2, per-user salt ---
+# --- Passwords: Argon2id; legacy PBKDF2 hashes are verified and upgraded on login ---
 def hash_password(pw):
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000)
-    return f"pbkdf2$200000${salt}${dk.hex()}"
+    if not isinstance(pw, str) or len(pw) > 256:
+        raise ValueError("Password length is invalid")
+    return PASSWORD_HASHER.hash(pw)
 
 def verify_password(pw, stored):
+    if not isinstance(pw, str) or len(pw) > 256 or not isinstance(stored, str):
+        return False
     try:
-        _, iters, salt, hexdk = stored.split("$")
-        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters))
+        if stored.startswith("$argon2id$"):
+            return bool(PASSWORD_HASHER.verify(stored, pw))
+        prefix, iters, salt, hexdk = stored.split("$")
+        iterations = int(iters)
+        if prefix != "pbkdf2" or iterations < 100_000 or iterations > 2_000_000:
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), iterations)
         return hmac.compare_digest(dk.hex(), hexdk)
     except Exception:
         return False
 
-# --- Tokens: HMAC signed, 7 day expiry ---
-def make_token(email):
+def password_hash_needs_upgrade(stored):
+    if not isinstance(stored, str) or not stored.startswith("$argon2id$"):
+        return True
+    try:
+        return PASSWORD_HASHER.check_needs_rehash(stored)
+    except Exception:
+        return True
+
+def token_digest(token):
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+# --- Tokens: HMAC signed, versioned, 12-hour expiry ---
+def make_token(email, auth_version=2):
     key = _active_signing_key()
     if not key:
         raise RuntimeError("JWT_SECRET env is required")
-    exp = int(time.time()) + 7*24*3600
-    payload = f"{email}.{exp}"
+    exp = int(time.time()) + 12 * 3600
+    encoded_email = base64.urlsafe_b64encode(email.lower().encode("utf-8")).decode("ascii").rstrip("=")
+    version = int(auth_version or 2)
+    payload = f"{encoded_email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 def verify_token(token):
-    # v12: try active key first, then every stored key + env, so rotation does not kill live sessions.
+    # New tokens encode email + auth version; legacy tokens are version 1 and are
+    # rejected after the additive auth_version migration forces a fresh sign-in.
     try:
-        email, exp, sig = token.rsplit(".", 2)
+        parts = str(token).split(".")
+        if len(parts) == 4 and parts[1].isdigit() and parts[2].isdigit() and re.fullmatch(r"[0-9a-f]{64}", parts[3]):
+            encoded_email, exp, version, sig = parts
+            payload = f"{encoded_email}.{exp}.{version}"
+            email = base64.urlsafe_b64decode(encoded_email + "=" * (-len(encoded_email) % 4)).decode("utf-8")
+            auth_version = int(version)
+        else:
+            email, exp, sig = str(token).rsplit(".", 2)
+            payload = f"{email}.{exp}"
+            auth_version = 1
         exp_i = int(exp)
-        if exp_i < time.time():
+        if exp_i < time.time() or not email:
             return None
         for key in _get_signing_keys():
-            expect = hmac.new(key.encode(), f"{email}.{exp}".encode(), hashlib.sha256).hexdigest()
+            expect = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
             if hmac.compare_digest(expect, sig):
-                return email.lower()
+                return (email.lower(), auth_version)
         return None
     except Exception:
         return None
 
 def rate_limited(ip, kind, limit, window_s):
-    key = (ip, kind); now = time.time()
-    lst = [t for t in RATE.get(key, []) if now - t < window_s]
-    lst.append(now); RATE[key] = lst
-    return len(lst) > limit
+    global RATE_CLEANUP_LAST
+    if not JWT_SECRET:
+        return True
+    now = time.time()
+    key = hmac.new(JWT_SECRET.encode(), f"{kind}|{ip}".encode(), hashlib.sha256).hexdigest()
+    db = None
+    try:
+        db = get_db()
+        row = db.execute(
+            """INSERT INTO rate_limit_buckets (key_hash, scope, window_start, attempts)
+               VALUES (?, ?, ?, 1)
+               ON CONFLICT (key_hash) DO UPDATE SET
+                 scope=EXCLUDED.scope,
+                 window_start=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                                   THEN EXCLUDED.window_start ELSE rate_limit_buckets.window_start END,
+                 attempts=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                               THEN 1 ELSE rate_limit_buckets.attempts + 1 END
+               RETURNING attempts""",
+            (key, kind, now, window_s, window_s)
+        ).fetchone()
+        if now - RATE_CLEANUP_LAST > 3600:
+            db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (now - 86400,))
+            RATE_CLEANUP_LAST = now
+        db.commit()
+        return int(row["attempts"] if row else limit + 1) > limit
+    except Exception:
+        try:
+            if db: db.rollback()
+        except Exception:
+            pass
+        return True
+    finally:
+        try:
+            if db: db.close()
+        except Exception:
+            pass
 
 # --- Ledger is truth ---
 def compute_balances(email, db=None):
