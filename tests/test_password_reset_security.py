@@ -73,6 +73,19 @@ class PasswordResetSecurityTests(unittest.TestCase):
         self.assertTrue(db.committed)
         self.assertTrue(db.closed)
         self.assertEqual(request.cleared_email, "member@example.com")
+        updates = [call for call in db.calls if "UPDATE users SET password_hash" in call[0]]
+        self.assertEqual(len(updates), 1)
+        self.assertIn("session_version=COALESCE(session_version,0)+1", updates[0][0])
+
+
+    def test_reset_rejects_passwords_below_twelve_characters(self):
+        request = Request()
+        with patch.object(backend, "rate_limited", return_value=False), \
+             patch.object(backend, "get_db") as get_db:
+            result = backend.H._reset(request, {"token": "one-time-token", "password": "short-pass"})
+        self.assertEqual(result[0], 400)
+        self.assertIn("12 characters", result[1]["error"])
+        get_db.assert_not_called()
 
     def test_reset_attempts_are_rate_limited(self):
         request = Request()
