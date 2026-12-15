@@ -921,7 +921,10 @@ class H(BaseHTTPRequestHandler):
     def _captcha_new(self):
         a = secrets.randbelow(9) + 1; b = secrets.randbelow(9) + 1
         cid = "cap-" + secrets.token_hex(8)
-        db = get_db(); db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso())); db.commit(); db.close()
+        db = get_db()
+        db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+        db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso()))
+        db.commit(); db.close()
         return {"captcha_id": cid, "question": f"{a} + {b} = ?", "hint": "Human check - solve the addition"}
     def _captcha_ok(self, body):
         cid = str(body.get("captcha_id","") or ""); ans = str(body.get("captcha_answer","") or body.get("captcha","") or "").strip()
@@ -1373,8 +1376,11 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/withdraw/approve" and method == "POST":
                 return self._withdraw_approve(body)
             if path == "/api/contact" and method == "POST":
+                if rate_limited(self._ip(), "contact", 5, 3600):
+                    return self._json(429, {"error": "Too many contact requests. Try again later."})
                 name = str(body.get("name","")).strip(); email = str(body.get("email","")).lower().strip(); msg = str(body.get("message","")).strip()
-                if not name or not re.match(r"\S+@\S+\.\S+", email) or not msg: return self._json(400, {"error": "Name, valid email, and message required"})
+                if not name or len(name) > 120 or len(email) > 254 or not re.match(r"\S+@\S+\.\S+", email) or not msg or len(msg) > 5000:
+                    return self._json(400, {"error": "Name, valid email, and a message of up to 5,000 characters are required"})
                 db = get_db(); tid = "tick-" + secrets.token_hex(8); db.execute("INSERT INTO contact_tickets (id,name,email,message,created_at) VALUES (?,?,?,?,?)", (tid, name, email, msg, now_iso())); db.commit(); db.close()
                 mail_result = send_email(SUPPORT_EMAIL, f"Contact ticket {tid} from {name}", f"From: {name} <{email}>\n\n{msg}")
                 return self._json(200, {"ok": True, "ticket_id": tid, "email_sent": bool(mail_result.get("email_sent"))})
@@ -1621,6 +1627,8 @@ class H(BaseHTTPRequestHandler):
                 return self._resend_verification(body)
             # ---- UPGRADE 13: CAPTCHA ----
             if path == "/api/captcha" and method == "GET":
+                if rate_limited(self._ip(), "captcha", 30, 3600):
+                    return self._json(429, {"error": "Too many human-check requests. Try again later."})
                 return self._json(200, {"ok": True, **self._captcha_new()})
             # ---- UPGRADE 3: Deposits list + public wallets + manual confirm ----
             if path == "/api/deposits" and method == "GET":
