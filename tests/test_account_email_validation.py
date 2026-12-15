@@ -1,5 +1,7 @@
+import os
 import unittest
 
+os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/test")
 import app as backend
 
 
