@@ -2120,12 +2120,38 @@ class H(BaseHTTPRequestHandler):
         # - PRIVATE read/write: terminal-accounts, deposits, withdrawals, transactions, kyc, contact-messages, referrals, sessions, pending-sync
         #   require Bearer (own rows only) or a short-lived owner session (all rows).
         # - OWNER-only write: editor-settings, backend-config, wallets, payouts, editor_versions
-        PUBLIC_READ = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans", "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
-        OWNER_ONLY_WRITE = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
+        # Explicit allowlist: the collection API must never become a generic
+        # read/write surface for arbitrary names stored in the shared table.
+        ALLOWED_COLLECTIONS = {
+            "cape-oreo-backend-config", "cape-oreo-bank-config", "cape-oreo-contact-messages",
+            "cape-oreo-deposits", "cape-oreo-editor-session", "cape-oreo-editor-settings",
+            "cape-oreo-editor-settings-chunks", "cape-oreo-editor-versions", "cape-oreo-faq",
+            "cape-oreo-kyc", "cape-oreo-legal", "cape-oreo-logins", "cape-oreo-owner-access",
+            "cape-oreo-payouts", "cape-oreo-pending-registrations", "cape-oreo-pending-sync",
+            "cape-oreo-plans", "cape-oreo-referrals", "cape-oreo-registrations", "cape-oreo-session",
+            "cape-oreo-terminal-accounts", "cape-oreo-transactions", "cape-oreo-visitor-view",
+            "cape-oreo-wallets", "cape-oreo-withdrawals", "memory"
+        }
+        if coll not in ALLOWED_COLLECTIONS:
+            return self._json(404, {"error": "Unknown collection"})
+        PUBLIC_READ = {
+            "cape-oreo-editor-settings", "cape-oreo-wallets", "cape-oreo-payouts",
+            "cape-oreo-plans", "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions"
+        }
+        OWNER_ONLY_READ = {
+            "cape-oreo-backend-config", "cape-oreo-bank-config", "cape-oreo-editor-session",
+            "cape-oreo-editor-settings-chunks", "cape-oreo-owner-access", "cape-oreo-session"
+        }
+        OWNER_ONLY_WRITE = OWNER_ONLY_READ | {
+            "cape-oreo-editor-settings", "cape-oreo-wallets", "cape-oreo-payouts",
+            "cape-oreo-editor-versions"
+        }
         requester = self._auth_email()
         _owner_body = body if isinstance(body, dict) else {}
         _owner_ok, _owner_err = self._require_owner(_owner_body)
         owner_ok = bool(_owner_ok)
+        if coll in OWNER_ONLY_READ and not owner_ok:
+            return self._json(401, {"error": "Owner required for this collection"})
         if method == "GET" and coll == "cape-oreo-wallets" and not ENABLE_DEPOSITS and not owner_ok:
             return self._json(200, {"ok": True, "records": [], "collection": coll, "count": 0})
         db = get_db()
@@ -2149,14 +2175,16 @@ class H(BaseHTTPRequestHandler):
                         raw_val = {"site":_site,"texts":_texts,"faqItems":raw_val.get("faqItems",[]),"editorPlans":raw_val.get("editorPlans",[]),"editorPayouts":[{k:x for k,x in p.items() if k not in ("email","ownerHash","verification_note","note")} for p in _pays],"depositWallets":_wallets,"wallets":_wallets,"savedAt":raw_val.get("savedAt")}
                     else:
                         db.close(); return self._json(401, {"error":"Owner login required to access editor data"})
-                if not isinstance(raw_val, dict):
-                    out.append({"id": r["id"], "value": raw_val}); continue
-                # Ownership filter for private collections: non-owner sees only own email rows.
-                if coll not in PUBLIC_READ and not owner_ok and requester:
-                    row_email = str(raw_val.get("email", "") or "").lower()
-                    # Rows without an email (e.g. editor chunks) are not private; allow them only if coll is public.
-                    if row_email and row_email != requester.lower():
+                # Private records must carry an email and match the signed-in
+                # account exactly. Missing email is not an ownership grant.
+                if coll not in PUBLIC_READ and not owner_ok:
+                    row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                    if not requester or not row_email or row_email != requester.lower():
                         continue
+                if not isinstance(raw_val, dict):
+                    if coll in PUBLIC_READ or owner_ok:
+                        out.append({"id": r["id"], "value": raw_val})
+                    continue
                 if coll == "cape-oreo-terminal-accounts":
                     email = str(raw_val.get("email", "") or "").lower()
                     bal = compute_balances(email) if email else {}
@@ -2184,8 +2212,9 @@ class H(BaseHTTPRequestHandler):
             if isinstance(_val, dict):
                 if coll not in PUBLIC_READ and not owner_ok:
                     if not requester: return self._json(401, {"error": "Login required"})
-                    row_email = str(_val.get("email", "") or "").lower()
-                    if row_email and row_email != requester.lower(): return self._json(403, {"error": "Not your record"})
+                    row_email = str(_val.get("email", "") or "").lower() if isinstance(_val, dict) else ""
+                    if not row_email or row_email != requester.lower():
+                        return self._json(403, {"error": "Not your record"})
                 _val = self._strip_pii(_val, is_owner=owner_ok, requester_email=requester)
             return self._json(200, {"ok": True, "data": {"id": row["id"], "value": _val}})
         if method in ("POST", "PUT"):
@@ -2233,17 +2262,30 @@ class H(BaseHTTPRequestHandler):
                 return self._json(400, {"error": err_m or "Save failed"})
             return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester) if isinstance(val, dict) else val}})
         if method == "DELETE" and rid:
-            # Delete requires owner, or the row owner.
+            # Public and owner-managed collections are never deletable by users.
             if not owner_ok:
-                if not requester: return self._json(401, {"error": "Login required"})
+                if coll in PUBLIC_READ or coll in OWNER_ONLY_WRITE:
+                    db.close()
+                    return self._json(403, {"error": "Owner required to delete this record"})
+                if not requester:
+                    db.close()
+                    return self._json(401, {"error": "Login required"})
                 _row = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
-                if _row:
-                    try:
-                        _v = json.loads(_row["data"]); _vv = _v.get("value", _v) if isinstance(_v, dict) else {}
-                        if isinstance(_vv, dict) and str(_vv.get("email","")).lower() and str(_vv.get("email","")).lower() != requester.lower():
-                            db.close(); return self._json(403, {"error": "Not your record"})
-                    except Exception: pass
-            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll)); db.commit(); db.close()
+                if not _row:
+                    db.close()
+                    return self._json(404, {"error": "Not found"})
+                try:
+                    _v = json.loads(_row["data"])
+                    _vv = _v.get("value", _v) if isinstance(_v, dict) else {}
+                except Exception:
+                    _vv = {}
+                _row_email = str(_vv.get("email", "") or "").lower() if isinstance(_vv, dict) else ""
+                if not _row_email or _row_email != requester.lower():
+                    db.close()
+                    return self._json(403, {"error": "Not your record"})
+            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll))
+            db.commit()
+            db.close()
             return self._json(200, {"ok": True})
         db.close(); return self._json(405, {"error": "Method not allowed"})
 
