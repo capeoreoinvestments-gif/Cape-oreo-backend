@@ -371,7 +371,7 @@ def make_token(email, session_version=0):
     except (TypeError, ValueError):
         version = 0
     exp = int(time.time()) + 7*24*3600
-    payload = f"{email}.{exp}.{version}"
+    payload = f"v2.{email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
@@ -381,15 +381,16 @@ def _verify_user_token(token):
 
     Legacy signed tokens are treated as version 0 so existing sessions remain
     valid until a password reset or password change increments the account version.
+    The explicit v2 prefix keeps parsing unambiguous for email addresses with periods.
     """
     try:
-        parts = str(token or "").rsplit(".", 3)
-        if len(parts) == 4:
-            email, exp, version_text, sig = parts
+        token_text = str(token or "")
+        if token_text.startswith("v2."):
+            email, exp, version_text, sig = token_text[3:].rsplit(".", 3)
             version = int(version_text)
-            payload = f"{email}.{exp}.{version_text}"
+            payload = f"v2.{email}.{exp}.{version_text}"
         else:
-            email, exp, sig = str(token or "").rsplit(".", 2)
+            email, exp, sig = token_text.rsplit(".", 2)
             version = 0
             payload = f"{email}.{exp}"
         exp_i = int(exp)
