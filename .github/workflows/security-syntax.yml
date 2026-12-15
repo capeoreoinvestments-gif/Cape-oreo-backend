@@ -1,0 +1,23 @@
+name: Backend security syntax checks
+
+on:
+  pull_request:
+    paths:
+      - "app.py"
+      - ".github/workflows/security-syntax.yml"
+  push:
+    branches: ["main", "security-hardening-2026-12"]
+    paths:
+      - "app.py"
+      - ".github/workflows/security-syntax.yml"
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile backend
+        run: python -m py_compile app.py
