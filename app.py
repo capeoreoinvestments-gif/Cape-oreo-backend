@@ -2252,8 +2252,12 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "email": row["email"], "verified": True})
 
     def _forgot(self, body):
+        # Limit reset-email generation to reduce inbox abuse; keep the response
+        # identical for existing and unknown accounts to prevent enumeration.
+        if rate_limited(self._ip(), "forgot_password", 5, 3600):
+            return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
         email = str(body.get("email","")).lower().strip()
-        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
+        if not re.match(r"\\S+@\\S+\\.\\S+", email): return self._json(400, {"error": "Valid email required"})
         db = get_db(); exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone(); db.close()
         # Always return ok to avoid leaking which emails exist
         if exists:
@@ -2263,7 +2267,7 @@ class H(BaseHTTPRequestHandler):
             mail_result = send_email(
                 email,
                 "Reset your Cape Oreo password",
-                f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message."
+                f"Hello,\\n\\nWe received a request to reset the password for your Cape Oreo account.\\n\\nUse this secure link to choose a new password (expires in 1 hour):\\n{link}\\n\\nIf you did not request this, you can safely ignore this message."
             )
             # Never log reset links, tokens, recipient addresses, or OAuth credentials.
             if not mail_result.get("email_sent"):
@@ -2283,11 +2287,20 @@ class H(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
 
     def _reset(self, body):
+        if rate_limited(self._ip(), "reset_password", 10, 3600):
+            return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
         token = str(body.get("token","")); pw = str(body.get("password",""))
         if not token or len(pw) < 8: return self._json(400, {"error": "Token and 8+ character password required"})
-        db = get_db(); row = db.execute("SELECT * FROM password_resets WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"])); db.execute("DELETE FROM password_resets WHERE token=?", (token,)); db.commit(); db.close()
+        # Consume the reset token atomically to prevent concurrent replay.
+        db = get_db()
+        row = db.execute("DELETE FROM password_resets WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        if not row:
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"]))
+        db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
+        db.commit()
+        db.close()
         self._clear_failed_logins(row["email"])
         return self._json(200, {"ok": True})
 
