@@ -1283,7 +1283,373 @@ class H(BaseHTTPRequestHandler):
                 return self._verify_email(body)
             if path == "/api/resend-verification" and method == "POST":
                 return self._resend_verification(body)
+            if path == "/api/verify-email" and method == "GET":
+                # Link click: ?token=... -> verify and return JSON. Frontend /verify-email route calls this.
+                _tok = query.get("token", [""])[0] if "token" in query else ""
+                return self._verify_email({"token": _tok})
+            if path == "/api/forgot-password" and method == "POST":
+                return self._forgot(body)
+            if path in ("/api/reset-password", "/api/reset_password") and method == "POST":
+                return self._reset(body)
+            if path == "/api/reset-password" and method == "POST":
+                return self._reset(body)
+            if path == "/api/me" and method == "GET":
+                email = self._auth_email()
+                if not email: return self._json(401, {"error": "Login required"})
+                db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
+                if not row: return self._json(404, {"error": "User not found"})
+                if not bool(row["email_verified"]): return self._json(403, {"error": "Email verification required. Verify your email before accessing your account.", "code": "EMAIL_NOT_VERIFIED"})
+                return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
+            # Settings / wallets - owner only, no bypass
+            # Owner verify - Editor unlock
+            if path == "/api/owner/verify" and method == "POST":
+                if rate_limited(self._ip(), "owner_verify", 5, 900) or rate_limited("global-owner", "owner_verify_global", 20, 900):
+                    return self._json(429, {"ok": False, "error": "Too many owner verification attempts. Try again in 15 minutes."})
+                _oh = str(body.get("ownerHash","") or "").lower().strip()
+                if not _oh: return self._json(400, {"ok": False, "error": "ownerHash required"})
+                _configured_owner = owner_hash()
+                if not _configured_owner: return self._json(503, {"ok": False, "error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
+                if not hmac.compare_digest(_oh, _configured_owner): return self._json(401, {"ok": False, "error": "Incorrect passcode"})
+                try:
+                    return self._json(200, {"ok": True, "ownerToken": make_owner_token(), "expiresIn": OWNER_SESSION_TTL})
+                except RuntimeError:
+                    return self._json(503, {"ok": False, "error": "Owner sessions are unavailable. Contact the site administrator."})
+            if path == "/api/settings" and method == "POST":
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
+                settings = body.get("settings")
+                if not isinstance(settings, dict): return self._json(400, {"error": "missing field: settings - send { ownerHash, settings }"})
+                # v12: /api/settings must write the record the site reads (editor-settings) AND create a version, not only backend-config.
+                self._put_collection("cape-oreo-editor-settings", {"value": settings, "savedAt": now_iso()}, body.get("id"))
+                self._put_collection("cape-oreo-backend-config", {"value": settings, "savedAt": now_iso()}, body.get("id"))
+                try:
+                    db = get_db(); _mv = db.execute("SELECT COALESCE(MAX(version),0) mv FROM editor_versions").fetchone()["mv"]; db.execute("INSERT INTO editor_versions (version, snapshot, note, created_at) VALUES (?,?,?,?)", (int(_mv)+1, json.dumps(settings), "Settings publish", now_iso())); db.commit(); db.close()
+                except Exception: pass
+                return self._json(200, {"ok": True, "saved": True})
+            if path == "/api/wallets" and method == "POST":
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
+                wallets = body.get("wallets")
+                if wallets is None: return self._json(400, {"error": "missing field: wallets - send { ownerHash, wallets }"})
+                self._put_collection("cape-oreo-wallets", {"value": wallets, "savedAt": now_iso()}, body.get("id"))
+                # Fix 2: Bridge wallets to frontend editor-settings so deposit UI sees them via existing loader
+                try:
+                    _db2 = get_db(); _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _db2.close()
+                    _existing = {}; _ex_id = None
+                    if _ex:
+                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
+                        except: _existing = {}
+                        _ex_id = _ex["id"]
+                    _merged = dict(_existing); _merged["depositWallets"] = wallets; _merged["wallets"] = wallets; _merged["savedAt"] = now_iso()
+                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
+                except Exception: pass
+                return self._json(200, {"ok": True, "saved": True})
+            # Account status controls - owner only. Success is the active state.
+            if path == "/api/registration/status" and method == "POST":
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401, err)
+                email = str(body.get("email","")).lower().strip(); status = str(body.get("status",""))
+                if not re.match(r"\S+@\S+\.\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
+                    return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
+                db = get_db()
+                cur = db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email))
+                if cur.rowcount == 0:
+                    db.close(); return self._json(404, {"error": "User not found"})
+                db.commit(); db.close()
+                self._audit("owner", "account_status_changed", email, "Account status set to " + status, self._ip())
+                return self._json(200, {"ok": True, "email": email, "status": status})
+            # Permanent account deletion - owner only; exact-email confirmation is required.
+            if path == "/api/admin/account/delete" and method == "POST":
+                ok, err = self._require_owner(body)
+                if not ok: return self._json(401, err)
+                email = str(body.get("email","")).lower().strip()
+                confirmation = str(body.get("confirmEmail","")).lower().strip()
+                if not re.match(r"\\S+@\\S+\\.\\S+", email): return self._json(400, {"error": "Valid email required"})
+                if confirmation != email: return self._json(400, {"error": "Type the exact account email to confirm permanent deletion"})
+                db = get_db()
+                user = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+                if not user:
+                    db.close(); return self._json(404, {"error": "User not found"})
+                ticket_ids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (email,)).fetchall()]
+                for ticket_id in ticket_ids:
+                    db.execute("DELETE FROM support_replies WHERE ticket_id=?", (ticket_id,))
+                db.execute("DELETE FROM users WHERE email=?", (email,))
+                db.execute("DELETE FROM ledger_entries WHERE email=?", (email,))
+                db.execute("DELETE FROM deposits WHERE email=?", (email,))
+                db.execute("DELETE FROM withdrawals WHERE email=?", (email,))
+                db.execute("DELETE FROM contact_tickets WHERE email=?", (email,))
+                db.execute("DELETE FROM kyc_submissions WHERE email=?", (email,))
+                db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (email, email))
+                db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+                db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
+                db.execute("DELETE FROM failed_logins WHERE email=?", (email,))
+                try:
+                    collection_rows = db.execute("SELECT id,data FROM collections").fetchall()
+                    for collection_row in collection_rows:
+                        try:
+                            record = json.loads(collection_row["data"])
+                            value = record.get("value", record) if isinstance(record, dict) else {}
+                            if isinstance(value, dict) and str(value.get("email","") or "").lower() == email:
+                                db.execute("DELETE FROM collections WHERE id=?", (collection_row["id"],))
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                db.commit(); db.close()
+                self._audit("owner", "account_permanently_deleted", email, "Owner permanently deleted account and associated records", self._ip())
+                return self._json(200, {"ok": True, "email": email, "deleted": True})
+            # Deposit / Withdraw
+            if path == "/api/deposit/request" and method == "POST":
+                return self._deposit(body)
+            if path == "/api/withdraw/request" and method == "POST":
+                return self._withdraw_request(body)
+            if path == "/api/withdraw/approve" and method == "POST":
+                return self._withdraw_approve(body)
+            if path == "/api/contact" and method == "POST":
+                name = str(body.get("name","")).strip(); email = str(body.get("email","")).lower().strip(); msg = str(body.get("message","")).strip()
+                if not name or not re.match(r"\S+@\S+\.\S+", email) or not msg: return self._json(400, {"error": "Name, valid email, and message required"})
+                db = get_db(); tid = "tick-" + secrets.token_hex(8); db.execute("INSERT INTO contact_tickets (id,name,email,message,created_at) VALUES (?,?,?,?,?)", (tid, name, email, msg, now_iso())); db.commit(); db.close()
+                mail_result = send_email(SUPPORT_EMAIL, f"Contact ticket {tid} from {name}", f"From: {name} <{email}>\n\n{msg}")
+                return self._json(200, {"ok": True, "ticket_id": tid, "email_sent": bool(mail_result.get("email_sent"))})
+            # ---- v12: Bank deposit config (owner sets it, public reads it) ----
+            if path == "/api/bank" and method == "GET":
+                if not ENABLE_DEPOSITS:
+                    return self._json(200, {"ok": True, "bank": {"enabled": False, "note": "Deposits are currently disabled. Do not send funds."}})
+                db = get_db(); _row = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-bank-config' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
+                _cfg = {}
+                if _row:
+                    try: _cfg = json.loads(_row["data"]).get("value", {}) or {}
+                    except: _cfg = {}
+                # Public: bank details are meant to be shown to depositors. Never include secrets here.
+                _cfg = {k: _cfg.get(k) for k in ("enabled", "bankName", "accountName", "accountNumber", "swift", "routing", "note", "currency")}
+                if not _cfg.get("enabled"):
+                    return self._json(200, {"ok": True, "bank": {"enabled": False, "note": "Bank deposit is not enabled. Use crypto deposit."}})
+                return self._json(200, {"ok": True, "bank": _cfg})
+            if path == "/api/bank" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _cfg = body.get("bank") or body.get("config") or body
+                if not isinstance(_cfg, dict): return self._json(400, {"error": "bank config required"})
+                # v12.1: accept both camelCase (owner.js) and snake_case (API / tests) keys.
+                _alias = {"bankName": ["bankName", "bank_name", "bank"], "accountName": ["accountName", "account_name", "account_holder"], "accountNumber": ["accountNumber", "account_number", "account_no"], "swift": ["swift", "swift_code", "bic"], "routing": ["routing", "routing_number"], "note": ["note", "notes"], "currency": ["currency", "curr"]}
+                _clean = {}
+                for _k, _aliases in _alias.items():
+                    _v = ""
+                    for _a in _aliases:
+                        if _cfg.get(_a) not in (None, ""): _v = _cfg.get(_a); break
+                    _clean[_k] = str(_v or "")
+                _clean["enabled"] = bool(_cfg.get("enabled", False))
+                self._put_collection("cape-oreo-bank-config", {"value": _clean, "savedAt": now_iso()})
+                return self._json(200, {"ok": True, "bank": _clean})
+            # ---- v12: Owner change passcode (actually changes it, stored as hash in owner_settings) ----
+            if path == "/api/owner/change-passcode" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _new = str(body.get("newPasscode", "") or body.get("new_passcode", "") or "").strip()
+                if len(_new) < 6: return self._json(400, {"error": "New passcode must be at least 6 characters"})
+                _h = hashlib.sha256(_new.encode()).hexdigest()
+                db = get_db(); db.execute("INSERT INTO owner_settings (key, value, updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("owner_hash", _h, now_iso())); db.commit(); db.close()
+                self._audit("owner", "passcode_change", "", "Owner passcode changed", self._ip())
+                return self._json(200, {"ok": True, "message": "Passcode changed. Use the new passcode from now on."})
+            # ---- v12: Deposit recheck (re-run Tronscan for a Pending deposit) ----
+            if path == "/api/deposit/recheck" and method == "POST":
+                _em = self._auth_email()
+                _owner_ok, _owner_err = self._require_owner(body)
+                _is_owner = bool(_owner_ok)
+                if not _em and not _is_owner: return self._json(401, _owner_err or {"error": "Login required"})
+                _did = str(body.get("deposit_id", "") or body.get("id", "") or "")
+                _tx = str(body.get("tx_hash", "") or body.get("txHash", "") or "")
+                db = get_db()
+                if _did: _row = db.execute("SELECT * FROM deposits WHERE id=? FOR UPDATE", (_did,)).fetchone()
+                elif _tx: _row = db.execute("SELECT * FROM deposits WHERE tx_hash=?", (_tx,)).fetchone()
+                else: _row = None
+                db.close()
+                if not _row: return self._json(404, {"error": "Deposit not found"})
+                if not _is_owner and _row["email"] != _em: return self._json(403, {"error": "Not your deposit"})
+                if _row["status"] == "Credited": return self._json(200, {"ok": True, "status": "Credited"})
+                _info = tronscan_tx(_row["tx_hash"])
+                _conf = (not bool(_info.get("_unavailable"))) and (bool(_info.get("confirmed", False)) or bool(_info.get("contractRet") == "SUCCESS"))
+                return self._json(200, {"ok": True, "status": "Pending", "chain_confirmed": bool(_conf), "message": "The transaction may be confirmed on-chain, but the balance remains Pending until an owner verifies the exact token, amount and receiving address." if _conf else "The transaction is not yet confirmed or the explorer is unavailable. The balance remains Pending."})
+            # ---- v12: Homepage stats - computed, not typed copy ----
+            if path == "/api/home/stats" and method == "GET":
+                db = get_db()
+                _rows = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
+                _users = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
+                db.close()
+                _items = []
+                for _r in _rows:
+                    try:
+                        _d = json.loads(_r["data"]); _v = _d.get("value", _d); _items.append(_v)
+                    except Exception: pass
+                _with_hash = [x for x in _items if x.get("verified_by_owner") is True and (x.get("tx_hash") or x.get("hash"))]
+                _total = sum(float(x.get("amount", 0) or 0) for x in _with_hash)
+                # Rating / reviews: no verified review store exists, so do NOT fabricate 4.9 / 12,000.
+                # Frontend hides those numbers when they are null.
+                return self._json(200, {"ok": True, "total_paid": _total, "payout_count": len(_with_hash), "investors": int(_users), "rating": None, "reviews": None})
+            # Canonical owner-editor publish. Keep the public site settings and editor snapshot in sync.
+            if path == "/api/editor/publish" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _snap = body.get("snapshot") or body.get("settings") or {}
+                if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
+                try:
+                    _db2 = get_db()
+                    _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone()
+                    _db2.close()
+                    _existing = {}
+                    _ex_id = None
+                    if _ex:
+                        try: _existing = json.loads(_ex["data"]).get("value", {}) or {}
+                        except Exception: _existing = {}
+                        _ex_id = _ex["id"]
+                    _site = dict(_existing.get("site", {}) or {})
+                    _texts = dict(_existing.get("texts", {}) or {})
+                    if isinstance(_snap.get("site"), dict): _site.update(_snap["site"])
+                    if isinstance(_snap.get("texts"), dict): _texts.update(_snap["texts"])
+                    # Translate legacy Visual Editor names into the exact text keys consumed by the live homepage.
+                    _legacy_text_map = {
+                        "heroTitle": "homeHeroTitle",
+                        "heroSubtitle": "homeHeroSubtitle",
+                        "announcement": "homeHeroBadge",
+                        "heroBadge": "homeHeroBadge",
+                        "heroButton1": "homeHeroButton1",
+                        "heroButton2": "homeHeroButton2",
+                        "plansTitle": "homePlansTitle",
+                        "plansSubtitle": "homePlansSubtitle"
+                    }
+                    for _old_key, _new_key in _legacy_text_map.items():
+                        _value = _snap.get(_old_key)
+                        if _value in (None, "") and isinstance(_snap.get("texts"), dict):
+                            _value = _snap["texts"].get(_old_key)
+                        if _value not in (None, ""):
+                            _texts[_new_key] = str(_value)
+                    if _snap.get("supportEmail"):
+                        _site["supportEmail"] = str(_snap["supportEmail"])
+                        _site["contactEmail"] = str(_snap["supportEmail"])
+                    if _snap.get("contactEmail"):
+                        _site["contactEmail"] = str(_snap["contactEmail"])
+                    _merged = dict(_existing)
+                    _merged["site"] = _site
+                    _merged["texts"] = _texts
+                    for _key in ("faqItems", "editorPlans", "editorPayouts", "depositWallets", "wallets", "bankDeposit"):
+                        if _key in _snap: _merged[_key] = _snap[_key]
+                    if "depositWallets" in _snap and "wallets" not in _snap:
+                        _merged["wallets"] = _snap["depositWallets"]
+                    # Persist editor plans to the canonical plans table as well as the public snapshot.
+                    _plan_count = None
+                    if isinstance(_snap.get("editorPlans"), list):
+                        _dbp = get_db()
+                        _dbp.execute("DELETE FROM plans")
+                        for _p in _snap.get("editorPlans", []):
+                            if not isinstance(_p, dict): continue
+                            _name = str(_p.get("name", "") or "").strip()[:80]
+                            if not _name: continue
+                            try: _min = max(0, float(_p.get("min", _p.get("min_deposit", 0)) or 0))
+                            except Exception: _min = 0
+                            _roi = str(_p.get("roi", _p.get("target_return", "")) or "")[:120]
+                            _duration = str(_p.get("duration", "") or "")[:80]
+                            _dbp.execute(
+                                "INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)",
+                                ("plan-" + secrets.token_hex(4), _name, _min, _roi, _duration, now_iso())
+                            )
+                        _plan_count = int(_dbp.execute("SELECT COUNT(*) c FROM plans WHERE active=1").fetchone()["c"])
+                        _dbp.commit()
+                        _dbp.close()
 
+                    # Import editor payout rows only as historical receipts. Never mark them verified.
+                    _receipt_created = 0
+                    _receipt_updated = 0
+                    _receipt_skipped = 0
+                    _receipt_skip_reasons = {}
+                    if isinstance(_snap.get("editorPayouts"), list):
+                        _dbp = get_db()
+                        _existing_rows = _dbp.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-payouts'").fetchall()
+                        _dbp.close()
+                        _existing_by_hash = {}
+                        for _er in _existing_rows:
+                            try:
+                                _ev = json.loads(_er["data"]); _ev = _ev.get("value", _ev)
+                                _eh = str(_ev.get("tx_hash") or _ev.get("hash") or "").strip().lower()
+                                if _eh: _existing_by_hash[_eh] = (_er["id"], _ev)
+                            except Exception: pass
+                        for _receipt in _snap.get("editorPayouts", []):
+                            if not isinstance(_receipt, dict):
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons["invalid_record"] = _receipt_skip_reasons.get("invalid_record", 0) + 1
+                                continue
+                            _tx = str(_receipt.get("tx_hash") or _receipt.get("hash") or _receipt.get("transaction_hash") or "").strip()
+                            _url = str(_receipt.get("url") or _receipt.get("receipt_url") or "").strip()
+                            try: _amount = float(_receipt.get("amount", 0) or 0)
+                            except Exception: _amount = 0
+                            _reason = ""
+                            if _amount <= 0: _reason = "invalid_amount"
+                            elif not _tx or len(_tx) < 20: _reason = "missing_or_invalid_transaction_hash"
+                            elif not _url.startswith("https://"): _reason = "missing_https_receipt_url"
+                            if _reason:
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons[_reason] = _receipt_skip_reasons.get(_reason, 0) + 1
+                                continue
+                            _key = _tx.lower()
+                            _prior = _existing_by_hash.get(_key)
+                            if _prior and _prior[1].get("verified_by_owner") is True:
+                                _receipt_skipped += 1
+                                _receipt_skip_reasons["already_verified_record_preserved"] = _receipt_skip_reasons.get("already_verified_record_preserved", 0) + 1
+                                continue
+                            _record = dict(_prior[1]) if _prior else {}
+                            _record.update({
+                                "amount": _amount,
+                                "currency": str(_receipt.get("currency", _record.get("currency", "USDT")) or "USDT")[:12].upper(),
+                                "tx_hash": _tx,
+                                "hash": _tx,
+                                "url": _url,
+                                "status": "Historical receipt — not owner verified",
+                                "record_type": "historical_receipt",
+                                "published": True,
+                                "verified_by_owner": False
+                            })
+                            _rn = _receipt.get("receipt_number", _record.get("receipt_number"))
+                            try:
+                                if _rn not in (None, ""): _record["receipt_number"] = int(_rn)
+                            except Exception: pass
+                            if _prior:
+                                self._put_collection("cape-oreo-payouts", {"value": _record, "savedAt": now_iso()}, _prior[0])
+                                _receipt_updated += 1
+                            else:
+                                self._put_collection("cape-oreo-payouts", {"value": _record, "savedAt": now_iso()})
+                                _receipt_created += 1
+                            _existing_by_hash[_key] = (_prior[0] if _prior else "", _record)
+                    _merged["snapshot"] = _snap
+                    _merged["savedAt"] = now_iso()
+                    _dbv = get_db()
+                    _version = int(_dbv.execute("SELECT COALESCE(MAX(version),0) AS mv FROM editor_versions").fetchone()["mv"] or 0) + 1
+                    _dbv.execute(
+                        "INSERT INTO editor_versions (id,version,snapshot,note,created_at,created_by) VALUES (?,?,?,?,?,?)",
+                        ("ver-" + secrets.token_hex(8), _version, json.dumps(_snap), str(body.get("note", "") or "Visual Editor publish"), now_iso(), "owner")
+                    )
+                    _dbv.commit()
+                    _dbv.close()
+                    _merged["editorVersion"] = _version
+                    self._put_collection("cape-oreo-editor-settings", {"value": _merged, "savedAt": now_iso()}, _ex_id)
+                    self._put_collection("cape-oreo-backend-config", {"value": _snap, "savedAt": now_iso()})
+                    self._audit("owner", "editor_publish", f"v{_version}", "Visual Editor publish", self._ip())
+                    return self._json(200, {"ok": True, "published": True, "version": _version, "savedAt": _merged["savedAt"],
+                                             "plans_saved": _plan_count,
+                                             "historical_receipts_created": _receipt_created,
+                                             "historical_receipts_updated": _receipt_updated,
+                                             "historical_receipts_skipped": _receipt_skipped,
+                                             "historical_receipt_skip_reasons": _receipt_skip_reasons,
+                                             "verified_payouts_modified": 0})
+                except Exception as _publish_error:
+                    try:
+                        print("editor_publish_failed:", str(_publish_error)[:240], flush=True)
+                    except Exception: pass
+                    return self._json(500, {"ok": False, "error": "editor_publish_failed"})
+            # ---- UPGRADE 1: Canonical config / source of truth ----
+
+            if path == "/api/config" and method == "GET":
+                db = get_db(); _pl = db.execute("SELECT name,min_deposit,target_return,duration,active FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); _lg = db.execute("SELECT type,version,title,effective_date FROM legal_versions").fetchall(); db.close()
+                return self._json(200, {"ok": True, "frontend_url": FRONTEND_URL, "api_base": "https://cape-oreo-backend-3.onrender.com", "plans": [{"name": r["name"]} for r in _pl], "legal": [{"type": r["type"], "version": r["version"], "title": r["title"], "effective_date": r["effective_date"]} for r in _lg], "referral_terms_version": "1.0", "support_sla": "First response within 24 hours on business days", "market_cache_seconds": 60})
+            # ---- UPGRADE 2: Resend verification ----
             if path == "/api/auth/resend-verification" and method == "POST":
                 return self._resend_verification(body)
             # ---- UPGRADE 13: CAPTCHA ----
