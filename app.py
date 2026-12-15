@@ -221,7 +221,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, password_hash TEXT NOT NULL,
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
-      status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0,
+      status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0, session_version INTEGER NOT NULL DEFAULT 0,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
       created_at TEXT, updated_at TEXT
     );
@@ -311,6 +311,7 @@ def init_db():
         ("withdrawals", "network", "TEXT"),
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
+        ("users", "session_version", "INTEGER NOT NULL DEFAULT 0"),
     ):
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
@@ -360,15 +361,53 @@ def verify_password(pw, stored):
     except Exception:
         return False
 
-# --- Tokens: HMAC signed, 7 day expiry ---
-def make_token(email):
+# --- User sessions: HMAC signed, 7 day expiry, per-account revocation version ---
+def make_token(email, session_version=0):
     key = _active_signing_key()
     if not key:
         raise RuntimeError("JWT_SECRET env is required")
+    try:
+        version = max(0, int(session_version or 0))
+    except (TypeError, ValueError):
+        version = 0
     exp = int(time.time()) + 7*24*3600
-    payload = f"{email}.{exp}"
+    payload = f"{email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
+
+
+def _verify_user_token(token):
+    """Return (email, session_version) for a valid token.
+
+    Legacy signed tokens are treated as version 0 so existing sessions remain
+    valid until a password reset or password change increments the account version.
+    """
+    try:
+        parts = str(token or "").rsplit(".", 3)
+        if len(parts) == 4:
+            email, exp, version_text, sig = parts
+            version = int(version_text)
+            payload = f"{email}.{exp}.{version_text}"
+        else:
+            email, exp, sig = str(token or "").rsplit(".", 2)
+            version = 0
+            payload = f"{email}.{exp}"
+        exp_i = int(exp)
+        if not email or exp_i <= time.time() or version < 0:
+            return None
+        for key in _get_signing_keys():
+            expected = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, sig):
+                return email.lower(), version
+        return None
+    except (TypeError, ValueError):
+        return None
+
+
+def verify_token(token):
+    # Compatibility wrapper for code that only needs the verified account email.
+    verified = _verify_user_token(token)
+    return verified[0] if verified else None
 
 # Owner access uses a short-lived server-signed session, never the reusable passcode hash.
 OWNER_SESSION_TTL = 15 * 60
@@ -780,14 +819,17 @@ class H(BaseHTTPRequestHandler):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
             return None
-        email = verify_token(h[7:].strip())
-        if not email:
+        verified = _verify_user_token(h[7:].strip())
+        if not verified:
             return None
+        email, token_version = verified
         try:
             db = get_db()
-            row = db.execute("SELECT email_verified,status FROM users WHERE email=?", (email,)).fetchone()
+            row = db.execute("SELECT email_verified,status,session_version FROM users WHERE email=?", (email,)).fetchone()
             db.close()
             if not row or not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
+                return None
+            if token_version != int(row["session_version"] or 0):
                 return None
             return email
         except Exception:
@@ -1212,7 +1254,7 @@ class H(BaseHTTPRequestHandler):
                 if not re.match(r"\S+@\S+\.\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
                     return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
                 db = get_db()
-                cur = db.execute("UPDATE users SET status=?, updated_at=? WHERE email=?", (status, now_iso(), email))
+                cur = db.execute("UPDATE users SET status=?, session_version=COALESCE(session_version,0)+1, updated_at=? WHERE email=?", (status, now_iso(), email))
                 if cur.rowcount == 0:
                     db.close(); return self._json(404, {"error": "User not found"})
                 db.commit(); db.close()
@@ -1923,27 +1965,18 @@ class H(BaseHTTPRequestHandler):
                 if _new:
                     if not _cur or not verify_password(_cur, _u["password_hash"]):
                         db.close(); return self._json(401, {"error": "Current password is incorrect"})
-                    db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
+                    db.execute("UPDATE users SET password_hash=?, session_version=COALESCE(session_version,0)+1, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
                 if _nm:
                     db.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_nm, now_iso(), _em))
                 db.commit()
-                _u2 = db.execute("SELECT email, name, plan, status, email_verified, referral_code FROM users WHERE email=?", (_em,)).fetchone()
+                _u2 = db.execute("SELECT email, name, plan, status, email_verified, referral_code, session_version FROM users WHERE email=?", (_em,)).fetchone()
                 db.close()
                 try: self._audit(_em, "profile_update", _em, "Profile updated", self._ip())
                 except Exception: pass
-                return self._json(200, {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}})
-            # ---- Resend verification (alias) ----
-            # Same behaviour as /api/auth/resend-verification. Some clients
-            # call the shorter path; both must work.
-            if path == "/api/resend-verification" and method == "POST":
-                _em = str(body.get("email","")).lower().strip()
-                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
-                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
-                if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
-                if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
-                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
-                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
-                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
+                response = {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}}
+                if _new:
+                    response["token"] = make_token(_em, int(_u2["session_version"] or 0))
+                return self._json(200, response)
             # Generic collections
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
@@ -2213,7 +2246,7 @@ class H(BaseHTTPRequestHandler):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
         if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
         if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
-        token = make_token(email)
+        token = make_token(email, int(row["session_version"] or 0))
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
@@ -2246,9 +2279,14 @@ class H(BaseHTTPRequestHandler):
         token = str(body.get("token","") or body.get("token", ""))
         # Also accept ?token= in query via body token only - frontend sends token
         if not token: return self._json(400, {"error": "Token required"})
-        db = get_db(); row = db.execute("SELECT * FROM email_verifications WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET email_verified=1 WHERE email=?", (row["email"],)); db.execute("DELETE FROM email_verifications WHERE token=?", (token,)); db.commit(); db.close()
+        db = get_db()
+        row = db.execute("DELETE FROM email_verifications WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        if not row:
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET email_verified=1 WHERE email=?", (row["email"],))
+        db.commit()
+        db.close()
         return self._json(200, {"ok": True, "email": row["email"], "verified": True})
 
     def _forgot(self, body):
@@ -2297,7 +2335,7 @@ class H(BaseHTTPRequestHandler):
         if not row:
             db.close()
             return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"]))
+        db.execute("UPDATE users SET password_hash=?, session_version=COALESCE(session_version,0)+1, updated_at=? WHERE email=?", (hash_password(pw), now_iso(), row["email"]))
         db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
         db.commit()
         db.close()
