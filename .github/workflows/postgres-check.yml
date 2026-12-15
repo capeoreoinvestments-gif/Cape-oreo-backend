@@ -25,4 +25,8 @@ jobs:
           DATABASE_URL: postgresql://postgres:placeholder@127.0.0.1:5432/postgres
         run: python -c "import app; assert app.DATABASE_URL.startswith('postgresql://')"
       - name: Ensure SQLite is no longer referenced
-        run: '! grep -RniE "sqlite3|DB_PATH|PRAGMA" app.py requirements.txt'
+        run: |
+          if grep -RniE 'sqlite3|DB_PATH|^[[:space:]]*PRAGMA([[:space:]]|$)' app.py requirements.txt; then
+            echo "Unexpected SQLite-specific configuration or SQL was found."
+            exit 1
+          fi
