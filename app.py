@@ -754,7 +754,6 @@ class H(BaseHTTPRequestHandler):
         # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Pragma", "no-cache")
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
