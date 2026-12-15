@@ -3,8 +3,8 @@ services:
   - type: web
     name: cape-oreo-backend-3
     runtime: python
-    region: frankfurt
-    plan: 0.5c-512mb
+    region: virginia
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python app.py
     healthCheckPath: /api/health
@@ -34,7 +34,7 @@ services:
       - key: AUTO_APPROVE
         value: "false"
       - key: REQUIRE_OWNER_APPROVAL
-        value: "true"
+        value: "false"
       - key: ENABLE_DEPOSITS
         value: "false"
       - key: ENABLE_WITHDRAWALS
