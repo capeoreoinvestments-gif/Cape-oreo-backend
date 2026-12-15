@@ -379,18 +379,22 @@ def make_owner_token():
         raise RuntimeError("JWT_SECRET env is required")
     exp = int(time.time()) + OWNER_SESSION_TTL
     nonce = secrets.token_urlsafe(18)
-    payload = f"owner.{exp}.{nonce}"
+    binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+    payload = f"owner.{exp}.{nonce}.{binding}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 def verify_owner_token(token):
     try:
-        prefix, exp, nonce, sig = str(token or "").rsplit(".", 3)
+        prefix, exp, nonce, binding, sig = str(token or "").rsplit(".", 4)
         exp_i = int(exp)
         if prefix != "owner" or exp_i <= time.time() or exp_i > time.time() + OWNER_SESSION_TTL + 30 or len(nonce) < 20:
             return False
-        payload = f"{prefix}.{exp}.{nonce}"
         for key in _get_signing_keys():
+            expected_binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+            if not hmac.compare_digest(expected_binding, binding):
+                continue
+            payload = f"{prefix}.{exp}.{nonce}.{binding}"
             expected = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
             if hmac.compare_digest(expected, sig):
                 return True
