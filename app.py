@@ -2106,22 +2106,7 @@ class H(BaseHTTPRequestHandler):
         db.commit(); db.close(); return rid
 
     def _strip_secrets(self, val):
-        # Recursively remove credentials and private tokens before any data reaches a public client.
-        blocked = {"passwordhash", "password_hash", "password", "salt", "passwordsalt", "hashed_password",
-                   "secret", "token", "ownerhash", "owner_hash", "ownerpasscode", "owner_passcode",
-                   "apikey", "api_key", "smtp_pass", "smtppass", "authorization", "jwt_secret", "jwtsecret",
-                   "private_key", "privatekey", "verification_token", "reset_token"}
-        if isinstance(val, list):
-            return [self._strip_secrets(item) for item in val]
-        if not isinstance(val, dict):
-            return val
-        out = {}
-        for key, value in val.items():
-            normalized = str(key).replace("-", "_").replace(" ", "").lower()
-            if normalized in blocked:
-                continue
-            out[key] = self._strip_secrets(value)
-        return out
+        return _strip_secret_fields(val)
 
     def _strip_pii(self, val, is_owner=False, requester_email=None):
         # v12: names, emails, wallet addresses, KYC ID numbers are PII.
