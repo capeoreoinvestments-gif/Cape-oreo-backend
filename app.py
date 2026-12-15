@@ -1211,7 +1211,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
             if path == "/api/editor/current" and method == "GET":
-                _oh = self.headers.get("X-Owner-Hash", "") or (query.get("ownerHash", [""])[0] if "ownerHash" in query else "")
+                _oh = self.headers.get("X-Owner-Hash", "")
                 _ok, _err = self._require_owner({"ownerHash": _oh})
                 if not _ok: return self._json(401, _err)
                 # Private editor snapshot: owner-only. The public app gets a sanitized settings view.
