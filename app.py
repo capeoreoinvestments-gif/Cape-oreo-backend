@@ -24,8 +24,8 @@ Env vars (set on Render, never in frontend):
   DATABASE_URL          Supabase PostgreSQL connection string (session pooler, port 5432)
   SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, SUPPORT_EMAIL
   TRONSCAN_API_KEY      optional
-  REQUIRE_OWNER_APPROVAL  "true" to hold new registrations as Pending until owner approves
-  AUTO_APPROVE          "true" to auto-approve (default false; keep false for owner approval)
+  REQUIRE_OWNER_APPROVAL / AUTO_APPROVE are legacy flags; new accounts are active but must verify email
+  Owner controls access by temporarily deactivating or permanently deleting accounts
   ENABLE_DEPOSITS       "true" only after the receiving/settlement workflow is approved
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
@@ -2128,7 +2128,7 @@ class H(BaseHTTPRequestHandler):
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
         try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
         except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email could not be sent. Use resend verification or contact support."})
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
