@@ -32,6 +32,7 @@ Env vars (set on Render, never in frontend):
 """
 import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
 import psycopg
+from argon2 import PasswordHasher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
@@ -156,7 +157,9 @@ def _set_collection_status(coll, ref_keys, status_updates):
         pass
 
 MARKET_CACHE = {}  # key -> (expires_at, json)
-RATE = {}  # (ip, kind) -> [timestamps]
+RATE_CLEANUP_LAST = 0
+MAX_BODY_BYTES = 1024 * 1024
+PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, hash_len=32, salt_len=16)
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -215,6 +218,31 @@ class PostgresConnection:
 
 def get_db(): return PostgresConnection()
 
+def _strip_secret_fields(val):
+    blocked = {
+        "password", "passwordhash", "password_hash", "hashedpassword", "hashed_password",
+        "passcode", "passcodehash", "passcode_hash", "ownerpasscode", "ownerhash",
+        "token", "apitoken", "sessiontoken", "session_token", "access_token", "refreshtoken",
+        "refresh_token", "verificationtoken", "verification_token", "resettoken", "reset_token",
+        "secret", "secretkey", "secret_key", "clientsecret", "client_secret", "apikey", "api_key",
+        "apisecret", "api_secret", "jwt", "jwtsecret", "jwt_secret", "authorization", "cookie",
+        "privatekey", "private_key", "mnemonic", "seedphrase", "seed_phrase", "recoveryphrase",
+        "recovery_phrase", "totpsecret", "totp_secret", "otpsecret", "otp_secret", "pin", "pinhash",
+        "pin_hash", "credential", "credentials", "salt", "passwordsalt"
+    }
+    blocked_normalized = {str(key).lower().replace("-", "").replace(" ", "").replace("_", "") for key in blocked}
+    if isinstance(val, dict):
+        out = {}
+        for key, value in val.items():
+            normalized = str(key).lower().replace("-", "").replace(" ", "").replace("_", "")
+            if normalized in blocked_normalized:
+                continue
+            out[key] = _strip_secret_fields(value)
+        return out
+    if isinstance(val, list):
+        return [_strip_secret_fields(item) for item in val]
+    return val
+
 def init_db():
     db = get_db()
     db.executescript("""
@@ -223,7 +251,7 @@ def init_db():
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
       status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
-      created_at TEXT, updated_at TEXT
+      created_at TEXT, updated_at TEXT, auth_version INTEGER DEFAULT 2
     );
     CREATE TABLE IF NOT EXISTS ledger_entries (
       id TEXT PRIMARY KEY, email TEXT NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL,
@@ -302,6 +330,12 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
     CREATE INDEX IF NOT EXISTS idx_analytics_event ON analytics_events(event);
     CREATE INDEX IF NOT EXISTS idx_failed_email ON failed_logins(email);
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      key_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, window_start DOUBLE PRECISION NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limit_window ON rate_limit_buckets(window_start);
+    CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
     """)
     # Safe additive migrations for existing persistent Render databases.
     for _table, _column, _definition in (
@@ -311,10 +345,43 @@ def init_db():
         ("withdrawals", "network", "TEXT"),
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
+        ("users", "auth_version", "INTEGER DEFAULT 2"),
     ):
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
+    # Keep every application table private to the backend service; the browser never talks to Supabase directly.
+    _private_tables = (
+        "users", "ledger_entries", "collections", "market_cache", "withdrawals", "deposits",
+        "contact_tickets", "password_resets", "owner_settings", "email_verifications", "kyc_submissions",
+        "referral_earnings", "plans", "editor_versions", "legal_versions", "audit_log",
+        "analytics_events", "uptime_checks", "captcha_challenges", "support_replies",
+        "failed_logins", "signing_keys", "rate_limit_buckets", "app_migrations"
+    )
+    for _tbl in _private_tables:
+        db.execute(f"ALTER TABLE {_tbl} ENABLE ROW LEVEL SECURITY")
+        db.execute(f"REVOKE ALL PRIVILEGES ON TABLE {_tbl} FROM PUBLIC, anon, authenticated")
+        db.execute(f"GRANT ALL PRIVILEGES ON TABLE {_tbl} TO service_role, postgres")
+    _migration = db.execute("SELECT name FROM app_migrations WHERE name=?", ("sanitize_collection_secrets_v1",)).fetchone()
+    if not _migration:
+        _stored_rows = db.execute("SELECT id,data FROM collections").fetchall()
+        for _stored_row in _stored_rows:
+            try:
+                _original = json.loads(_stored_row["data"])
+                _cleaned = _strip_secret_fields(_original)
+                if _cleaned != _original:
+                    db.execute("UPDATE collections SET data=?, updated_at=? WHERE id=?", (json.dumps(_cleaned), now_iso(), _stored_row["id"]))
+            except Exception:
+                continue
+        # The global editor-unlocked flag is not an authentication mechanism.
+        db.execute("DELETE FROM collections WHERE collection='cape-oreo-editor-session'")
+        db.execute("INSERT INTO app_migrations (name,applied_at) VALUES (?,?)", ("sanitize_collection_secrets_v1", now_iso()))
+    db.execute("DELETE FROM password_resets WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM email_verifications WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (time.time() - 86400,))
+    _failed_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    db.execute("DELETE FROM failed_logins WHERE created_at < ?", (_failed_cutoff,))
     db.commit()
     # Seed plans + legal once (idempotent)
     try:
