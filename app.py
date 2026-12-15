@@ -30,7 +30,7 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
 import psycopg
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
@@ -855,7 +855,20 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             pass
     def _ip(self):
-        return self.headers.get("X-Forwarded-For", self.client_address[0] if self.client_address else "unknown").split(",")[0].strip()
+        # Render appends the connecting client address to X-Forwarded-For. Use the
+        # rightmost valid address, not the leftmost client-supplied value, which is spoofable.
+        forwarded = []
+        for value in (self.headers.get_all("X-Forwarded-For", []) or []):
+            forwarded.extend(part.strip() for part in value.split(",") if part.strip())
+        for candidate in reversed(forwarded):
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                continue
+        try:
+            return str(ipaddress.ip_address(self.client_address[0]))
+        except Exception:
+            return "unknown"
 
     def do_GET(self): self._route("GET")
     def do_POST(self): self._route("POST")
