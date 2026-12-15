@@ -1958,8 +1958,8 @@ class H(BaseHTTPRequestHandler):
                 _bal = compute_balances(_em)
                 return self._json(200, {"ok": True, "balances": _bal})
             # ---- Account delete (user deletes own account) ----
-            # Account deletion always requires an unexpired Bearer token whose
-            # subject exactly matches the account email in the request body.
+            # Account deletion requires a current login session, exact email
+            # confirmation, a fresh password check and per-IP abuse protection.
             # Deletes the user and all of their rows (ledger, deposits,
             # withdrawals, tickets + replies, KYC, referrals, resets,
             # verifications, failed logins, and their collection rows).
@@ -1971,9 +1971,20 @@ class H(BaseHTTPRequestHandler):
                     return self._json(401, {"error": "A valid login token is required to delete an account"})
                 if _tok_email != _em:
                     return self._json(403, {"error": "Token does not match this account"})
+                _confirmation = str(body.get("confirmEmail", "") or "").lower().strip()
+                if _confirmation != _em:
+                    return self._json(400, {"error": "Type the exact account email to confirm deletion"})
+                _current_password = str(body.get("current_password", "") or "")
+                if not _current_password:
+                    return self._json(400, {"error": "Current password is required to delete an account"})
+                if rate_limited(self._ip(), "account_delete", 5, 3600):
+                    return self._json(429, {"error": "Too many account deletion attempts. Try again later."})
                 db = get_db()
-                _u = db.execute("SELECT id FROM users WHERE email=?", (_em,)).fetchone()
+                _u = db.execute("SELECT id, password_hash FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                if not verify_password(_current_password, _u["password_hash"]):
+                    db.close()
+                    return self._json(401, {"error": "Current password is incorrect"})
                 _tids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (_em,)).fetchall()]
                 for _tid in _tids:
                     db.execute("DELETE FROM support_replies WHERE ticket_id=?", (_tid,))
