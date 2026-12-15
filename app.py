@@ -2292,6 +2292,8 @@ class H(BaseHTTPRequestHandler):
                     return self._json(401, {"error": "Owner required for this collection"})
             elif not requester and not owner_ok:
                 return self._json(401, {"error": "Login required to write this collection"})
+            if coll == "cape-oreo-contact-messages" and rate_limited(self._ip(), "contact_message", 5, 3600):
+                return self._json(429, {"error": "Too many contact messages. Try again later."})
             if rate_limited(self._ip(), "collection_write", 120, 300):
                 return self._json(429, {"error": "Too many collection writes. Try again later."})
 
