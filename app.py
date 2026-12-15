@@ -2022,7 +2022,7 @@ class H(BaseHTTPRequestHandler):
                 _cur = str(body.get("current_password", "") or "")
                 _new = str(body.get("new_password", "") or "")
                 if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and not password_meets_minimum(_new): return self._json(400, {"error": f"New password must be at least {PASSWORD_MIN_LENGTH} characters"})
+                if _new and not password_meets_minimum(_new): return self._json(400, {"error": f"New password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
                 if _new:
@@ -2257,7 +2257,7 @@ class H(BaseHTTPRequestHandler):
         if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw): return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
         if len(name) < 2: return self._json(400, {"error": "Name required"})
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
         if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
         # Anti-self-referral: referral code must not belong to the same email
         _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
@@ -2408,7 +2408,7 @@ class H(BaseHTTPRequestHandler):
             return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
         token = str(body.get("token","")); pw = str(body.get("password",""))
         if not token: return self._json(400, {"error": "Password reset token required"})
-        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be between {PASSWORD_MIN_LENGTH} and {PASSWORD_MAX_LENGTH} characters"})
+        if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
         # Consume the reset token atomically to prevent concurrent replay.
         db = get_db()
         row = db.execute("DELETE FROM password_resets WHERE token IN (?,?) AND expires_at>=? RETURNING email", (token_digest(token), token, time.time())).fetchone()
