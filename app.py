@@ -32,6 +32,7 @@ Env vars (set on Render, never in frontend):
 """
 import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
 import psycopg
+from argon2 import PasswordHasher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
@@ -156,7 +157,9 @@ def _set_collection_status(coll, ref_keys, status_updates):
         pass
 
 MARKET_CACHE = {}  # key -> (expires_at, json)
-RATE = {}  # (ip, kind) -> [timestamps]
+RATE_CLEANUP_LAST = 0
+MAX_BODY_BYTES = 1024 * 1024
+PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19456, parallelism=1, hash_len=32, salt_len=16)
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -215,6 +218,31 @@ class PostgresConnection:
 
 def get_db(): return PostgresConnection()
 
+def _strip_secret_fields(val):
+    blocked = {
+        "password", "passwordhash", "password_hash", "hashedpassword", "hashed_password",
+        "passcode", "passcodehash", "passcode_hash", "ownerpasscode", "ownerhash",
+        "token", "apitoken", "sessiontoken", "session_token", "access_token", "refreshtoken",
+        "refresh_token", "verificationtoken", "verification_token", "resettoken", "reset_token",
+        "secret", "secretkey", "secret_key", "clientsecret", "client_secret", "apikey", "api_key",
+        "apisecret", "api_secret", "jwt", "jwtsecret", "jwt_secret", "authorization", "cookie",
+        "privatekey", "private_key", "mnemonic", "seedphrase", "seed_phrase", "recoveryphrase",
+        "recovery_phrase", "totpsecret", "totp_secret", "otpsecret", "otp_secret", "pin", "pinhash",
+        "pin_hash", "credential", "credentials", "salt", "passwordsalt"
+    }
+    blocked_normalized = {str(key).lower().replace("-", "").replace(" ", "").replace("_", "") for key in blocked}
+    if isinstance(val, dict):
+        out = {}
+        for key, value in val.items():
+            normalized = str(key).lower().replace("-", "").replace(" ", "").replace("_", "")
+            if normalized in blocked_normalized:
+                continue
+            out[key] = _strip_secret_fields(value)
+        return out
+    if isinstance(val, list):
+        return [_strip_secret_fields(item) for item in val]
+    return val
+
 def init_db():
     db = get_db()
     db.executescript("""
@@ -223,7 +251,7 @@ def init_db():
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
       status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
-      created_at TEXT, updated_at TEXT
+      created_at TEXT, updated_at TEXT, auth_version INTEGER DEFAULT 2
     );
     CREATE TABLE IF NOT EXISTS ledger_entries (
       id TEXT PRIMARY KEY, email TEXT NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL,
@@ -302,6 +330,12 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_log(created_at);
     CREATE INDEX IF NOT EXISTS idx_analytics_event ON analytics_events(event);
     CREATE INDEX IF NOT EXISTS idx_failed_email ON failed_logins(email);
+    CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+      key_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, window_start DOUBLE PRECISION NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS idx_rate_limit_window ON rate_limit_buckets(window_start);
+    CREATE TABLE IF NOT EXISTS app_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL);
     """)
     # Safe additive migrations for existing persistent Render databases.
     for _table, _column, _definition in (
@@ -311,10 +345,43 @@ def init_db():
         ("withdrawals", "network", "TEXT"),
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
+        ("users", "auth_version", "INTEGER DEFAULT 2"),
     ):
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
+    # Keep every application table private to the backend service; the browser never talks to Supabase directly.
+    _private_tables = (
+        "users", "ledger_entries", "collections", "market_cache", "withdrawals", "deposits",
+        "contact_tickets", "password_resets", "owner_settings", "email_verifications", "kyc_submissions",
+        "referral_earnings", "plans", "editor_versions", "legal_versions", "audit_log",
+        "analytics_events", "uptime_checks", "captcha_challenges", "support_replies",
+        "failed_logins", "signing_keys", "rate_limit_buckets", "app_migrations"
+    )
+    for _tbl in _private_tables:
+        db.execute(f"ALTER TABLE {_tbl} ENABLE ROW LEVEL SECURITY")
+        db.execute(f"REVOKE ALL PRIVILEGES ON TABLE {_tbl} FROM PUBLIC, anon, authenticated")
+        db.execute(f"GRANT ALL PRIVILEGES ON TABLE {_tbl} TO service_role, postgres")
+    _migration = db.execute("SELECT name FROM app_migrations WHERE name=?", ("sanitize_collection_secrets_v1",)).fetchone()
+    if not _migration:
+        _stored_rows = db.execute("SELECT id,data FROM collections").fetchall()
+        for _stored_row in _stored_rows:
+            try:
+                _original = json.loads(_stored_row["data"])
+                _cleaned = _strip_secret_fields(_original)
+                if _cleaned != _original:
+                    db.execute("UPDATE collections SET data=?, updated_at=? WHERE id=?", (json.dumps(_cleaned), now_iso(), _stored_row["id"]))
+            except Exception:
+                continue
+        # The global editor-unlocked flag is not an authentication mechanism.
+        db.execute("DELETE FROM collections WHERE collection='cape-oreo-editor-session'")
+        db.execute("INSERT INTO app_migrations (name,applied_at) VALUES (?,?)", ("sanitize_collection_secrets_v1", now_iso()))
+    db.execute("DELETE FROM password_resets WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM email_verifications WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+    db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (time.time() - 86400,))
+    _failed_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    db.execute("DELETE FROM failed_logins WHERE created_at < ?", (_failed_cutoff,))
     db.commit()
     # Seed plans + legal once (idempotent)
     try:
@@ -346,27 +413,47 @@ def init_db():
         pass
     db.close()
 
-# --- Passwords: PBKDF2, per-user salt ---
+# --- Passwords: Argon2id; legacy PBKDF2 hashes upgrade on successful login ---
 def hash_password(pw):
-    salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000)
-    return f"pbkdf2$200000${salt}${dk.hex()}"
+    if not isinstance(pw, str) or len(pw) > 256:
+        raise ValueError("Password length is invalid")
+    return PASSWORD_HASHER.hash(pw)
 
 def verify_password(pw, stored):
+    if not isinstance(pw, str) or len(pw) > 256 or not isinstance(stored, str):
+        return False
     try:
-        _, iters, salt, hexdk = stored.split("$")
-        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(iters))
+        if stored.startswith("$argon2id$"):
+            return bool(PASSWORD_HASHER.verify(stored, pw))
+        prefix, iters, salt, hexdk = stored.split("$")
+        iterations = int(iters)
+        if prefix != "pbkdf2" or iterations < 100_000 or iterations > 2_000_000:
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), iterations)
         return hmac.compare_digest(dk.hex(), hexdk)
     except Exception:
         return False
 
-# --- Tokens: HMAC signed, 7 day expiry ---
-def make_token(email):
+def password_hash_needs_upgrade(stored):
+    if not isinstance(stored, str) or not stored.startswith("$argon2id$"):
+        return True
+    try:
+        return PASSWORD_HASHER.check_needs_rehash(stored)
+    except Exception:
+        return True
+
+def token_digest(token):
+    return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
+# --- User sessions: signed, versioned, 12-hour expiry ---
+def make_token(email, auth_version=2):
     key = _active_signing_key()
     if not key:
         raise RuntimeError("JWT_SECRET env is required")
-    exp = int(time.time()) + 7*24*3600
-    payload = f"{email}.{exp}"
+    exp = int(time.time()) + 12 * 3600
+    encoded_email = base64.urlsafe_b64encode(email.lower().encode("utf-8")).decode("ascii").rstrip("=")
+    version = int(auth_version or 2)
+    payload = f"{encoded_email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
@@ -403,25 +490,65 @@ def verify_owner_token(token):
         return False
 
 def verify_token(token):
-    # v12: try active key first, then every stored key + env, so rotation does not kill live sessions.
+    # Legacy tokens are treated as version 1 and rejected by auth_version=2.
     try:
-        email, exp, sig = token.rsplit(".", 2)
-        exp_i = int(exp)
-        if exp_i < time.time():
+        parts = str(token).split(".")
+        if len(parts) == 4 and parts[1].isdigit() and parts[2].isdigit() and re.fullmatch(r"[0-9a-f]{64}", parts[3]):
+            encoded_email, exp, version, sig = parts
+            payload = f"{encoded_email}.{exp}.{version}"
+            email = base64.urlsafe_b64decode(encoded_email + "=" * (-len(encoded_email) % 4)).decode("utf-8")
+            auth_version = int(version)
+        else:
+            email, exp, sig = str(token).rsplit(".", 2)
+            payload = f"{email}.{exp}"
+            auth_version = 1
+        if int(exp) < time.time() or not email:
             return None
         for key in _get_signing_keys():
-            expect = hmac.new(key.encode(), f"{email}.{exp}".encode(), hashlib.sha256).hexdigest()
-            if hmac.compare_digest(expect, sig):
-                return email.lower()
+            expected = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            if hmac.compare_digest(expected, sig):
+                return (email.lower(), auth_version)
         return None
     except Exception:
         return None
 
 def rate_limited(ip, kind, limit, window_s):
-    key = (ip, kind); now = time.time()
-    lst = [t for t in RATE.get(key, []) if now - t < window_s]
-    lst.append(now); RATE[key] = lst
-    return len(lst) > limit
+    global RATE_CLEANUP_LAST
+    if not JWT_SECRET:
+        return True
+    now = time.time()
+    key_hash = hmac.new(JWT_SECRET.encode(), f"{kind}|{ip}".encode(), hashlib.sha256).hexdigest()
+    db = None
+    try:
+        db = get_db()
+        row = db.execute(
+            """INSERT INTO rate_limit_buckets (key_hash, scope, window_start, attempts)
+               VALUES (?, ?, ?, 1)
+               ON CONFLICT (key_hash) DO UPDATE SET
+                 scope=EXCLUDED.scope,
+                 window_start=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                                   THEN EXCLUDED.window_start ELSE rate_limit_buckets.window_start END,
+                 attempts=CASE WHEN rate_limit_buckets.window_start + ? <= EXCLUDED.window_start
+                               THEN 1 ELSE rate_limit_buckets.attempts + 1 END
+               RETURNING attempts""",
+            (key_hash, kind, now, window_s, window_s)
+        ).fetchone()
+        if now - RATE_CLEANUP_LAST > 3600:
+            db.execute("DELETE FROM rate_limit_buckets WHERE window_start < ?", (now - 86400,))
+            RATE_CLEANUP_LAST = now
+        db.commit()
+        return int(row["attempts"] if row else limit + 1) > limit
+    except Exception:
+        try:
+            if db: db.rollback()
+        except Exception:
+            pass
+        return True
+    finally:
+        try:
+            if db: db.close()
+        except Exception:
+            pass
 
 # --- Ledger is truth ---
 def compute_balances(email, db=None):
@@ -750,10 +877,14 @@ class H(BaseHTTPRequestHandler):
     def _security_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Permitted-Cross-Domain-Policies", "none")
         # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
@@ -764,8 +895,12 @@ class H(BaseHTTPRequestHandler):
         self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n < 0 or n > 1024 * 1024:
+        if n < 0 or n > MAX_BODY_BYTES:
             raise ValueError("Request body too large")
+        if n:
+            content_type = (self.headers.get("Content-Type", "").split(";", 1)[0] or "").strip().lower()
+            if content_type != "application/json":
+                raise ValueError("Content-Type must be application/json")
         raw = self.rfile.read(n) if n else b""
         if not raw:
             return {}
@@ -780,18 +915,23 @@ class H(BaseHTTPRequestHandler):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
             return None
-        email = verify_token(h[7:].strip())
-        if not email:
+        verified = verify_token(h[7:].strip())
+        if not verified:
             return None
+        email, token_version = verified
+        db = None
         try:
             db = get_db()
-            row = db.execute("SELECT email_verified,status FROM users WHERE email=?", (email,)).fetchone()
+            row = db.execute("SELECT email_verified,status,auth_version FROM users WHERE email=?", (email,)).fetchone()
             db.close()
             if not row or not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
                 return None
+            if int(row["auth_version"] or 2) != int(token_version):
+                return None
             return email
         except Exception:
-            try: db.close()
+            try:
+                if db: db.close()
             except Exception: pass
             return None
     def _require_owner(self, body):
@@ -812,7 +952,10 @@ class H(BaseHTTPRequestHandler):
     def _captcha_new(self):
         a = secrets.randbelow(9) + 1; b = secrets.randbelow(9) + 1
         cid = "cap-" + secrets.token_hex(8)
-        db = get_db(); db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso())); db.commit(); db.close()
+        db = get_db()
+        db.execute("DELETE FROM captcha_challenges WHERE expires_at < ?", (time.time(),))
+        db.execute("INSERT INTO captcha_challenges (id,answer,expires_at,created_at) VALUES (?,?,?,?)", (cid, str(a+b), time.time()+600, now_iso()))
+        db.commit(); db.close()
         return {"captcha_id": cid, "question": f"{a} + {b} = ?", "hint": "Human check - solve the addition"}
     def _captcha_ok(self, body):
         cid = str(body.get("captcha_id","") or ""); ans = str(body.get("captcha_answer","") or body.get("captcha","") or "").strip()
@@ -1134,6 +1277,11 @@ class H(BaseHTTPRequestHandler):
                     try: _wl = json.loads(_w["data"]).get("value", [])
                     except: _wl = []
                 return self._json(200, {"ok": True, "wallets": _wl})
+            # One-time addition challenge; bounded by persistent per-IP limits.
+            if path == "/api/captcha" and method == "GET":
+                if rate_limited(self._ip(), "captcha", 30, 3600):
+                    return self._json(429, {"error": "Too many human-check requests. Try again later."})
+                return self._json(200, {"ok": True, **self._captcha_new()})
             # Register
             if path == "/api/register" and method == "POST":
                 return self._register(body)
@@ -1916,14 +2064,18 @@ class H(BaseHTTPRequestHandler):
                 _nm = str(body.get("name", "") or "").strip()
                 _cur = str(body.get("current_password", "") or "")
                 _new = str(body.get("new_password", "") or "")
-                if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and len(_new) < 8: return self._json(400, {"error": "New password must be at least 8 characters"})
+                if _nm and (len(_nm) < 2 or len(_nm) > 120): return self._json(400, {"error": "Name must be between 2 and 120 characters"})
+                if _new and (len(_new) < 12 or len(_new) > 256): return self._json(400, {"error": "New password must be 12–256 characters"})
+                if len(_cur) > 256: return self._json(400, {"error": "Current password is invalid"})
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
+                _new_token = None
                 if _new:
                     if not _cur or not verify_password(_cur, _u["password_hash"]):
                         db.close(); return self._json(401, {"error": "Current password is incorrect"})
-                    db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
+                    _version = int(_u["auth_version"] or 2) + 1
+                    db.execute("UPDATE users SET password_hash=?, auth_version=?, updated_at=? WHERE email=?", (hash_password(_new), _version, now_iso(), _em))
+                    _new_token = make_token(_em, _version)
                 if _nm:
                     db.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_nm, now_iso(), _em))
                 db.commit()
@@ -1931,19 +2083,14 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 try: self._audit(_em, "profile_update", _em, "Profile updated", self._ip())
                 except Exception: pass
-                return self._json(200, {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}})
+                _response = {"ok": True, "user": {"email": _u2["email"], "name": _u2["name"], "plan": _u2["plan"], "status": _u2["status"], "email_verified": bool(_u2["email_verified"]), "referral_code": _u2["referral_code"]}}
+                if _new_token: _response["token"] = _new_token
+                return self._json(200, _response)
             # ---- Resend verification (alias) ----
             # Same behaviour as /api/auth/resend-verification. Some clients
             # call the shorter path; both must work.
             if path == "/api/resend-verification" and method == "POST":
-                _em = str(body.get("email","")).lower().strip()
-                if not re.match(r"\S+@\S+\.\S+", _em): return self._json(400, {"error": "Valid email required"})
-                db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
-                if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
-                if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
-                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
-                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
-                return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
+                return self._resend_verification(body)
             # Generic collections
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
@@ -1966,22 +2113,7 @@ class H(BaseHTTPRequestHandler):
         db.commit(); db.close(); return rid
 
     def _strip_secrets(self, val):
-        # Recursively remove credentials and private tokens before any data reaches a public client.
-        blocked = {"passwordhash", "password_hash", "password", "salt", "passwordsalt", "hashed_password",
-                   "secret", "token", "ownerhash", "owner_hash", "ownerpasscode", "owner_passcode",
-                   "apikey", "api_key", "smtp_pass", "smtppass", "authorization", "jwt_secret", "jwtsecret",
-                   "private_key", "privatekey", "verification_token", "reset_token"}
-        if isinstance(val, list):
-            return [self._strip_secrets(item) for item in val]
-        if not isinstance(val, dict):
-            return val
-        out = {}
-        for key, value in val.items():
-            normalized = str(key).replace("-", "_").replace(" ", "").lower()
-            if normalized in blocked:
-                continue
-            out[key] = self._strip_secrets(value)
-        return out
+        return _strip_secret_fields(val)
 
     def _strip_pii(self, val, is_owner=False, requester_email=None):
         # v12: names, emails, wallet addresses, KYC ID numbers are PII.
@@ -2016,288 +2148,429 @@ class H(BaseHTTPRequestHandler):
 
     def _collection(self, method, path, body, query):
         parts = [p for p in path.split("/") if p]
-        if len(parts) < 3: return self._json(400, {"error": "collection name required"})
-        coll = urllib.parse.unquote(parts[2]); rid = urllib.parse.unquote(parts[3]) if len(parts) > 3 else None
-        # v12: /api/collection is NOT open. Auth + PII rules:
-        # - PUBLIC read (no login): editor-settings, wallets (deposit addresses), payouts, plans, faq, legal, editor_versions
-        #   (wallets/payouts are owner-published, not user PII; payouts strip email below)
-        # - PRIVATE read/write: terminal-accounts, deposits, withdrawals, transactions, kyc, contact-messages, referrals, sessions, pending-sync
-        #   require Bearer (own rows only) or a short-lived owner session (all rows).
-        # - OWNER-only write: editor-settings, backend-config, wallets, payouts, editor_versions
-        PUBLIC_READ = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans", "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
-        OWNER_ONLY_WRITE = {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-editor-versions", "cape-oreo-editor-session"}
+        if len(parts) < 3:
+            return self._json(400, {"error": "collection name required"})
+        coll = urllib.parse.unquote(parts[2])
+        rid = urllib.parse.unquote(parts[3]) if len(parts) > 3 else None
+        ALLOWED_COLLECTIONS = {
+            "cape-oreo-backend-config", "cape-oreo-deposits", "cape-oreo-editor-session",
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-editor-versions",
+            "cape-oreo-logins", "cape-oreo-owner-access", "cape-oreo-payouts",
+            "cape-oreo-pending-registrations", "cape-oreo-pending-sync", "cape-oreo-plans",
+            "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-referrals", "cape-oreo-registrations",
+            "cape-oreo-session", "cape-oreo-terminal-accounts", "cape-oreo-transactions",
+            "cape-oreo-visitor-view", "cape-oreo-wallets", "cape-oreo-withdrawals",
+            "cape-oreo-kyc", "cape-oreo-contact-messages", "memory"
+        }
+        if coll not in ALLOWED_COLLECTIONS:
+            return self._json(404, {"error": "Unknown collection"})
+        PUBLIC_READ = {
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks",
+            "cape-oreo-wallets", "cape-oreo-payouts", "cape-oreo-plans",
+            "cape-oreo-faq", "cape-oreo-legal", "cape-oreo-editor-versions"
+        }
+        OWNER_ONLY_WRITE = {
+            "cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks",
+            "cape-oreo-backend-config", "cape-oreo-wallets", "cape-oreo-payouts",
+            "cape-oreo-editor-versions", "cape-oreo-editor-session", "cape-oreo-owner-access"
+        }
         requester = self._auth_email()
-        _owner_body = body if isinstance(body, dict) else {}
-        _owner_ok, _owner_err = self._require_owner(_owner_body)
-        owner_ok = bool(_owner_ok)
+        owner_ok, _owner_error = self._require_owner(body if isinstance(body, dict) else {})
+        owner_ok = bool(owner_ok)
+
         if method == "GET" and coll == "cape-oreo-wallets" and not ENABLE_DEPOSITS and not owner_ok:
             return self._json(200, {"ok": True, "records": [], "collection": coll, "count": 0})
-        db = get_db()
+
         if method == "GET" and not rid:
             if coll not in PUBLIC_READ and not requester and not owner_ok:
-                db.close(); return self._json(401, {"error": "Login required to read this collection"})
-            rows = db.execute("SELECT id, data FROM collections WHERE collection=? ORDER BY created_at", (coll,)).fetchall(); db.close()
+                return self._json(401, {"error": "Login required to read this collection"})
+            db = get_db()
+            rows = db.execute("SELECT id, data FROM collections WHERE collection=? ORDER BY created_at", (coll,)).fetchall()
+            db.close()
             out = []
-            for r in rows:
-                try: v = json.loads(r["data"])
-                except Exception: v = {}
-                raw_val = v.get("value", v) if isinstance(v, dict) else v
+            for row in rows:
+                try:
+                    stored = json.loads(row["data"])
+                except Exception:
+                    stored = {}
+                raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+
                 if coll in {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config"} and not owner_ok:
-                    # Do not expose private snapshot chunks or backend configuration to public callers.
-                    if coll == "cape-oreo-editor-settings" and isinstance(raw_val, dict):
-                        _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
-                        _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
-                        _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
-                        _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
-                        _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
-                        raw_val = {"site":_site,"texts":_texts,"faqItems":raw_val.get("faqItems",[]),"editorPlans":raw_val.get("editorPlans",[]),"editorPayouts":[{k:x for k,x in p.items() if k not in ("email","ownerHash","verification_note","note")} for p in _pays],"depositWallets":_wallets,"wallets":_wallets,"savedAt":raw_val.get("savedAt")}
-                    else:
-                        db.close(); return self._json(401, {"error":"Owner login required to access editor data"})
-                if not isinstance(raw_val, dict):
-                    out.append({"id": r["id"], "value": raw_val}); continue
-                # Ownership filter for private collections: non-owner sees only own email rows.
-                if coll not in PUBLIC_READ and not owner_ok and requester:
-                    row_email = str(raw_val.get("email", "") or "").lower()
-                    # Rows without an email (e.g. editor chunks) are not private; allow them only if coll is public.
-                    if row_email and row_email != requester.lower():
+                    if coll != "cape-oreo-editor-settings" or not isinstance(raw_val, dict):
+                        return self._json(401, {"error": "Owner login required to access editor data"})
+                    _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
+                    _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
+                    _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
+                    _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
+                    _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                    raw_val = {
+                        "site": _site, "texts": _texts, "faqItems": raw_val.get("faqItems", []),
+                        "editorPlans": raw_val.get("editorPlans", []),
+                        "editorPayouts": [{k: x for k, x in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _pays],
+                        "depositWallets": _wallets, "wallets": _wallets, "savedAt": raw_val.get("savedAt")
+                    }
+
+                if coll not in PUBLIC_READ and not owner_ok:
+                    row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                    if not requester or not row_email or row_email != requester.lower():
                         continue
+
+                if not isinstance(raw_val, dict):
+                    if coll in PUBLIC_READ or owner_ok:
+                        out.append({"id": row["id"], "value": raw_val})
+                    continue
+
                 if coll == "cape-oreo-terminal-accounts":
                     email = str(raw_val.get("email", "") or "").lower()
-                    bal = compute_balances(email) if email else {}
+                    balances = compute_balances(email) if email else {}
                     clean = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)
-                    # Terminal accounts: a non-owner must not see another user's balances at all (already filtered above).
-                    out.append({"id": r["id"], "value": {**clean, **bal, "computed_from_ledger": True}})
+                    out.append({"id": row["id"], "value": {**clean, **balances, "computed_from_ledger": True}})
                 elif coll == "cape-oreo-payouts":
-                    # Only owner-verified records are public. Never expose recipient email or internal review notes.
-                    if raw_val.get("verified_by_owner") is not True:
+                    if not owner_ok and raw_val.get("verified_by_owner") is not True:
                         continue
                     clean = dict(self._strip_secrets(raw_val))
-                    clean.pop("email", None)
-                    clean.pop("verification_note", None)
-                    clean.pop("note", None)
-                    out.append({"id": r["id"], "value": clean})
+                    if not owner_ok:
+                        clean.pop("email", None)
+                        clean.pop("verification_note", None)
+                        clean.pop("note", None)
+                    out.append({"id": row["id"], "value": clean})
                 else:
-                    out.append({"id": r["id"], "value": self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)})
+                    out.append({"id": row["id"], "value": self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)})
             return self._json(200, {"ok": True, "records": out, "collection": coll, "count": len(out)})
+
         if method == "GET" and rid:
-            row = db.execute("SELECT id, data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone(); db.close()
-            if not row: return self._json(404, {"error": "Not found"})
-            try: v = json.loads(row["data"])
-            except Exception: v = {}
-            _val = v.get("value", v) if isinstance(v, dict) else v
-            if isinstance(_val, dict):
-                if coll not in PUBLIC_READ and not owner_ok:
-                    if not requester: return self._json(401, {"error": "Login required"})
-                    row_email = str(_val.get("email", "") or "").lower()
-                    if row_email and row_email != requester.lower(): return self._json(403, {"error": "Not your record"})
-                _val = self._strip_pii(_val, is_owner=owner_ok, requester_email=requester)
-            return self._json(200, {"ok": True, "data": {"id": row["id"], "value": _val}})
+            db = get_db()
+            row = db.execute("SELECT id, data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
+            db.close()
+            if not row:
+                return self._json(404, {"error": "Not found"})
+            try:
+                stored = json.loads(row["data"])
+            except Exception:
+                stored = {}
+            raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+
+            if coll not in PUBLIC_READ and not owner_ok:
+                row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                if not requester:
+                    return self._json(401, {"error": "Login required"})
+                if not row_email or row_email != requester.lower():
+                    return self._json(403, {"error": "Not your record"})
+
+            if coll in {"cape-oreo-editor-settings", "cape-oreo-editor-settings-chunks", "cape-oreo-backend-config"} and not owner_ok:
+                if coll != "cape-oreo-editor-settings" or not isinstance(raw_val, dict):
+                    return self._json(401, {"error": "Owner login required to access editor data"})
+                _site = self._strip_secrets(raw_val.get("site", {}) if isinstance(raw_val.get("site", {}), dict) else {})
+                _texts = self._strip_secrets(raw_val.get("texts", {}) if isinstance(raw_val.get("texts", {}), dict) else {})
+                _wallets = raw_val.get("depositWallets", raw_val.get("wallets", []))
+                _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
+                _pays = [p for p in (raw_val.get("editorPayouts", []) if isinstance(raw_val.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
+                raw_val = {
+                    "site": _site, "texts": _texts, "faqItems": raw_val.get("faqItems", []),
+                    "editorPlans": raw_val.get("editorPlans", []),
+                    "editorPayouts": [{k: x for k, x in p.items() if k not in ("email", "ownerHash", "verification_note", "note")} for p in _pays],
+                    "depositWallets": _wallets, "wallets": _wallets, "savedAt": raw_val.get("savedAt")
+                }
+            if coll == "cape-oreo-payouts" and not owner_ok and isinstance(raw_val, dict) and raw_val.get("verified_by_owner") is not True:
+                return self._json(404, {"error": "Not found"})
+            if coll == "cape-oreo-terminal-accounts" and isinstance(raw_val, dict):
+                email = str(raw_val.get("email", "") or "").lower()
+                balances = compute_balances(email) if email else {}
+                clean = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester)
+                raw_val = {**clean, **balances, "computed_from_ledger": True}
+            else:
+                raw_val = self._strip_pii(raw_val, is_owner=owner_ok, requester_email=requester) if isinstance(raw_val, dict) else raw_val
+            return self._json(200, {"ok": True, "data": {"id": row["id"], "value": raw_val}})
+
         if method in ("POST", "PUT"):
             if coll in {"cape-oreo-deposits", "cape-oreo-withdrawals"}:
                 return self._json(409, {"error": "Use the dedicated authenticated transaction request endpoint. Generic collection writes are disabled for financial records."})
             if coll == "cape-oreo-kyc":
                 return self._json(503, {"error": "Identity verification is disabled until a secure verification provider, encrypted storage, and privacy and retention controls are configured."})
-            # Writes require auth, except owner-only collections require ownerHash.
             if coll in OWNER_ONLY_WRITE:
-                if not owner_ok: return self._json(401, {"error": "Owner required for this collection"})
-            else:
-                if not requester and not owner_ok: return self._json(401, {"error": "Login required to write this collection"})
+                if not owner_ok:
+                    return self._json(401, {"error": "Owner required for this collection"})
+            elif not requester and not owner_ok:
+                return self._json(401, {"error": "Login required to write this collection"})
+            if coll == "cape-oreo-contact-messages" and rate_limited(self._ip(), "contact_message", 5, 3600):
+                return self._json(429, {"error": "Too many contact messages. Try again later."})
+            if rate_limited(self._ip(), "collection_write", 120, 300):
+                return self._json(429, {"error": "Too many collection writes. Try again later."})
+
             val = body.get("value", body) if isinstance(body, dict) else {}
-            if not isinstance(val, dict): val = {}
-            if coll in {"cape-oreo-deposits", "cape-oreo-withdrawals", "cape-oreo-kyc"} and requester and not _email_is_verified(requester):
-                return self._json(403, {"error": "Verify your email before using deposits, withdrawals or identity verification."})
-            # A user may only write rows for their own email.
+            if not isinstance(val, dict):
+                return self._json(400, {"error": "Collection value must be an object"})
+            val = self._strip_secrets(val)
             if not owner_ok and requester:
-                v_email = str(val.get("email", "") or "").lower()
-                if v_email and v_email != requester.lower():
+                value_email = str(val.get("email", "") or "").lower()
+                if value_email and value_email != requester.lower():
                     return self._json(403, {"error": "You can only write your own records"})
-                if not v_email:
-                    val = dict(val); val["email"] = requester.lower()
-            if coll == "cape-oreo-terminal-accounts" and isinstance(val, dict):
-                for k in ("deposits_total","pnl_total","total_balance","available","total"):
-                    val.pop(k, None)
+                if not value_email:
+                    val = dict(val)
+                    val["email"] = requester.lower()
+            if coll == "cape-oreo-terminal-accounts":
+                val = dict(val)
+                for key in ("deposits_total", "pnl_total", "total_balance", "available", "total"):
+                    val.pop(key, None)
+
+            if method == "PUT" and not rid:
+                return self._json(400, {"error": "Record ID required for update"})
+            target_id = rid if method == "PUT" else body.get("id")
+            if target_id and not owner_ok:
+                db = get_db()
+                existing = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (target_id, coll)).fetchone()
+                db.close()
+                if existing:
+                    try:
+                        existing_stored = json.loads(existing["data"])
+                        existing_val = existing_stored.get("value", existing_stored) if isinstance(existing_stored, dict) else existing_stored
+                    except Exception:
+                        existing_val = {}
+                    existing_email = str(existing_val.get("email", "") or "").lower() if isinstance(existing_val, dict) else ""
+                    if not existing_email or existing_email != requester.lower():
+                        return self._json(403, {"error": "You cannot replace another user's record"})
+                elif method == "PUT":
+                    return self._json(404, {"error": "Record not found"})
+
             payload = {"value": val, "savedAt": now_iso()}
-            if body.get("idempotency_key"): payload["idempotency_key"] = body["idempotency_key"]
-            # v12: validate BEFORE returning success. Mirror returns (ok, error); on failure delete row + return 400.
+            if body.get("idempotency_key"):
+                payload["idempotency_key"] = body["idempotency_key"]
             if method == "PUT" and rid:
                 nid = self._put_collection(coll, payload, rid)
-                ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or "")
+                ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key", "") or "")
                 if not ok_m:
                     try:
-                        _dbd = get_db(); _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll)); _dbd.commit(); _dbd.close()
-                    except Exception: pass
+                        _dbd = get_db()
+                        _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll))
+                        _dbd.commit()
+                        _dbd.close()
+                    except Exception:
+                        pass
                     return self._json(400, {"error": err_m or "Save failed"})
-                return self._json(200, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester) if isinstance(val, dict) else val}})
-            nid = self._put_collection(coll, payload, body.get("id"))
-            ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key","") or body.get("idempotencyKey","") or "")
+                return self._json(200, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester)}})
+            nid = self._put_collection(coll, payload, target_id)
+            ok_m, err_m = _mirror_collection_to_canonical(coll, val, body.get("idempotency_key", "") or body.get("idempotencyKey", "") or "")
             if not ok_m:
                 try:
-                    _dbd = get_db(); _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll)); _dbd.commit(); _dbd.close()
-                except Exception: pass
+                    _dbd = get_db()
+                    _dbd.execute("DELETE FROM collections WHERE id=? AND collection=?", (nid, coll))
+                    _dbd.commit()
+                    _dbd.close()
+                except Exception:
+                    pass
                 return self._json(400, {"error": err_m or "Save failed"})
-            return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester) if isinstance(val, dict) else val}})
+            return self._json(201, {"ok": True, "data": {"id": nid, "value": self._strip_pii(val, is_owner=owner_ok, requester_email=requester)}})
+
         if method == "DELETE" and rid:
-            # Delete requires owner, or the row owner.
             if not owner_ok:
-                if not requester: return self._json(401, {"error": "Login required"})
-                _row = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
-                if _row:
-                    try:
-                        _v = json.loads(_row["data"]); _vv = _v.get("value", _v) if isinstance(_v, dict) else {}
-                        if isinstance(_vv, dict) and str(_vv.get("email","")).lower() and str(_vv.get("email","")).lower() != requester.lower():
-                            db.close(); return self._json(403, {"error": "Not your record"})
-                    except Exception: pass
-            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll)); db.commit(); db.close()
+                if not requester:
+                    return self._json(401, {"error": "Login required"})
+                db = get_db()
+                row = db.execute("SELECT data FROM collections WHERE id=? AND collection=?", (rid, coll)).fetchone()
+                db.close()
+                if not row:
+                    return self._json(404, {"error": "Not found"})
+                try:
+                    stored = json.loads(row["data"])
+                    raw_val = stored.get("value", stored) if isinstance(stored, dict) else stored
+                except Exception:
+                    raw_val = {}
+                row_email = str(raw_val.get("email", "") or "").lower() if isinstance(raw_val, dict) else ""
+                if not row_email or row_email != requester.lower():
+                    return self._json(403, {"error": "Not your record"})
+            if rate_limited(self._ip(), "collection_delete", 60, 300):
+                return self._json(429, {"error": "Too many delete requests. Try again later."})
+            db = get_db()
+            db.execute("DELETE FROM collections WHERE id=? AND collection=?", (rid, coll))
+            db.commit()
+            db.close()
             return self._json(200, {"ok": True})
-        db.close(); return self._json(405, {"error": "Method not allowed"})
+        return self._json(405, {"error": "Method not allowed"})
 
 
     def _register(self, body):
         ip = self._ip()
-        if rate_limited(ip, "register", 10, 3600): return self._json(429, {"error": "Too many registrations from this address. Try again later."})
-        name = str(body.get("name","")).strip(); email = str(body.get("email","")).lower().strip()
-        pw = str(body.get("password","") or body.get("passwordHash","") or "")
-        # Frontend may send plain password (correct) or a hash - if it looks like a hash, reject and ask for plain
-        if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw): return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
-        if len(name) < 2: return self._json(400, {"error": "Name required"})
-        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        if len(pw) < 8: return self._json(400, {"error": "Password must be 8+ characters"})
-        if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
-        # Anti-self-referral: referral code must not belong to the same email
-        _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
+        if rate_limited(ip, "register", 10, 3600):
+            return self._json(429, {"error": "Too many registrations from this address. Try again later."})
+        name = str(body.get("name", "")).strip()
+        email = str(body.get("email", "")).lower().strip()
+        pw = str(body.get("password", "") or body.get("passwordHash", "") or "")
+        if len(pw) >= 64 and re.fullmatch(r"[0-9a-f]{64}", pw):
+            return self._json(400, {"error": "Send the password over HTTPS; do not send a client-generated hash."})
+        if len(name) < 2 or len(name) > 120:
+            return self._json(400, {"error": "Name must be between 2 and 120 characters"})
+        if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return self._json(400, {"error": "Valid email required"})
+        if len(pw) < 12 or len(pw) > 256:
+            return self._json(400, {"error": "Password must be 12–256 characters"})
+        if not self._captcha_ok(body):
+            return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
+        _ref_code = str(body.get("referralCode", "") or body.get("referredByCode", "") or "").strip().upper()
         if _ref_code and _ref_code != "NONE":
-            _dbx = get_db(); _ro = _dbx.execute("SELECT email FROM users WHERE referral_code=?", (_ref_code,)).fetchone(); _dbx.close()
-            if _ro and _ro["email"] == email: return self._json(400, {"error": "Self-referral is not allowed"})
-            if not _ro and _ref_code: pass  # unknown code -> still allow, stored as-is, validated separately
-        if not body.get("terms_accepted"): return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
-        if not body.get("age_confirmed"): return self._json(422, {"error": "You must confirm you are 18+"})
-        plan = str(body.get("plan","Growth")); ref_by = str(body.get("referralCode","") or body.get("referredByCode","") or "NONE")
+            _dbx = get_db()
+            _ro = _dbx.execute("SELECT email FROM users WHERE referral_code=?", (_ref_code,)).fetchone()
+            _dbx.close()
+            if _ro and _ro["email"] == email:
+                return self._json(400, {"error": "Self-referral is not allowed"})
+        if not body.get("terms_accepted"):
+            return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
+        if not body.get("age_confirmed"):
+            return self._json(422, {"error": "You must confirm you are 18+"})
+        plan = str(body.get("plan", "Growth"))
+        ref_by = str(body.get("referralCode", "") or body.get("referredByCode", "") or "NONE")
         status = "Success"
-        db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
-        if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
-        uid = "u-" + secrets.token_hex(8); code = "CAPE-" + secrets.token_hex(4).upper()
-        db.execute("INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction","")), now_iso()))
-        db.commit(); db.close()
-        # Verification email
-        token = secrets.token_urlsafe(32); exp = time.time()+24*3600
-        db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso())); db.commit(); db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
-        em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nNo return is promised. Review the written terms and risk disclosure before making a decision.")
+        db = get_db()
+        existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
+        if existing:
+            db.close()
+            return self._json(409, {"error": "Account already exists. Try login."})
+        uid = "u-" + secrets.token_hex(8)
+        code = "CAPE-" + secrets.token_hex(4).upper()
+        db.execute(
+            "INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction", "")), now_iso())
+        )
+        db.commit()
+        db.close()
+        token = secrets.token_urlsafe(32)
+        exp = time.time() + 24 * 3600
+        db = get_db()
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso()))
+        db.commit()
+        db.close()
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
+        em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nReview the written terms and risk disclosure before making any decision.")
         if status == "Success":
-            # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
-        try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
-        except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
+        try:
+            self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
+        except Exception:
+            pass
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason", ""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
-        # v12: login rate limit is 10 per 5 min per IP, ABOVE the 5-fail lockout, so lockout (423) is the one the user sees after 5 wrong passwords.
-        if rate_limited(ip, "login", 10, 300): return self._json(429, {"error": "Too many login attempts. Try again in 5 minutes."})
-        _em0 = str(body.get("email","")).lower().strip()
-        if _em0 and self._is_locked(_em0):
+        if rate_limited(ip, "login", 10, 300):
+            return self._json(429, {"error": "Too many login attempts. Try again in 5 minutes."})
+        email = str(body.get("email", "")).lower().strip()
+        pw = str(body.get("password", "") or "")
+        if not email or len(email) > 254 or not pw or len(pw) > 256:
+            return self._json(400, {"error": "Email and password required"})
+        if not JWT_SECRET:
+            return self._json(503, {"error": "JWT_SECRET env is required on Render"})
+        if self._is_locked(email):
             return self._json(423, {"error": "Account locked after too many failed logins. Try again in 15 minutes."})
-        email = str(body.get("email","")).lower().strip(); pw = str(body.get("password","") or "")
-        if not email or not pw: return self._json(400, {"error": "Email and password required"})
-        if not JWT_SECRET: return self._json(503, {"error": "JWT_SECRET env is required on Render"})
-        db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
+        db = get_db()
+        row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        db.close()
         if not row or not verify_password(pw, row["password_hash"]):
             try:
-                db2 = get_db(); db2.execute("INSERT INTO failed_logins (id,email,ip,created_at) VALUES (?,?,?,?)", ("fl-" + secrets.token_hex(8), email, ip, now_iso())); db2.commit(); db2.close()
+                db2 = get_db()
+                db2.execute("INSERT INTO failed_logins (id,email,ip,created_at) VALUES (?,?,?,?)", ("fl-" + secrets.token_hex(8), email, ip, now_iso()))
+                db2.commit()
+                db2.close()
                 self._audit(email, "login_failed", email, "Failed login", ip)
-            except Exception: pass
+            except Exception:
+                pass
             return self._json(401, {"error": "Incorrect email or password"})
+        if password_hash_needs_upgrade(row["password_hash"]):
+            db = get_db()
+            db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(pw), now_iso(), email))
+            db.commit()
+            db.close()
         self._clear_failed_logins(email)
         if not bool(row["email_verified"]):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
-        if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
-        if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
-        token = make_token(email)
+        if row["status"] == "Deactivated":
+            return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
+        if row["status"] in ("Pending", "Rejected"):
+            return self._json(403, {"error": "This account is inactive. Contact support."})
+        token = make_token(email, int(row["auth_version"] or 2))
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
-        # Generic response prevents account enumeration. Only unverified accounts
-        # receive a fresh link; old outstanding tokens are invalidated.
-        ip = self._ip()
-        if rate_limited(ip, "resend_verification", 5, 3600):
+        if rate_limited(self._ip(), "resend_verification", 5, 3600):
             return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         email = str(body.get("email", "")).lower().strip()
-        if not re.match(r"\S+@\S+\.\S+", email):
-            return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+        generic = {"ok": True, "message": "If the account needs verification, a fresh link will be sent."}
+        if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return self._json(200, generic)
         db = get_db()
-        row = db.execute("SELECT name, email_verified FROM users WHERE email=?", (email,)).fetchone()
+        row = db.execute("SELECT name,email_verified FROM users WHERE email=?", (email,)).fetchone()
         if not row or bool(row["email_verified"]):
             db.close()
-            return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+            return self._json(200, generic)
         token = secrets.token_urlsafe(32)
         exp = time.time() + 24 * 3600
         db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
-        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso()))
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso()))
         db.commit()
         db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.")
         if not sent.get("email_sent"):
             return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
-        return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link has been sent."})
+        return self._json(200, generic)
 
     def _verify_email(self, body):
-        token = str(body.get("token","") or body.get("token", ""))
-        # Also accept ?token= in query via body token only - frontend sends token
-        if not token: return self._json(400, {"error": "Token required"})
-        db = get_db(); row = db.execute("SELECT * FROM email_verifications WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET email_verified=1 WHERE email=?", (row["email"],)); db.execute("DELETE FROM email_verifications WHERE token=?", (token,)); db.commit(); db.close()
+        if rate_limited(self._ip(), "verify_email", 20, 3600):
+            return self._json(429, {"error": "Too many verification attempts. Request a fresh link later."})
+        token = str(body.get("token", "") or "")
+        if not token or len(token) > 512:
+            return self._json(400, {"error": "Token required"})
+        db = get_db()
+        row = db.execute("SELECT * FROM email_verifications WHERE token IN (?,?)", (token_digest(token), token)).fetchone()
+        if not row or row["expires_at"] < time.time():
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET email_verified=1, updated_at=? WHERE email=?", (now_iso(), row["email"]))
+        db.execute("DELETE FROM email_verifications WHERE token=?", (row["token"],))
+        db.commit()
+        db.close()
         return self._json(200, {"ok": True, "email": row["email"], "verified": True})
 
     def _forgot(self, body):
-        # Limit reset-email generation to reduce inbox abuse; keep the response
-        # identical for existing and unknown accounts to prevent enumeration.
         if rate_limited(self._ip(), "forgot_password", 5, 3600):
             return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
-        email = str(body.get("email","")).lower().strip()
-        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        db = get_db(); exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone(); db.close()
-        # Always return ok to avoid leaking which emails exist
+        email = str(body.get("email", "")).lower().strip()
+        if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
+        db = get_db()
+        exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
+        db.close()
         if exists:
-            token = secrets.token_urlsafe(32); exp = time.time()+3600
-            db = get_db(); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?) ON CONFLICT (token) DO UPDATE SET email=EXCLUDED.email, expires_at=EXCLUDED.expires_at, created_at=EXCLUDED.created_at", (email, token, exp, now_iso())); db.commit(); db.close()
-            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html?token={urllib.parse.quote(token)}"
-            mail_result = send_email(
-                email,
-                "Reset your Cape Oreo password",
-                f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message."
-            )
-            # Never log reset links, tokens, recipient addresses, or OAuth credentials.
+            token = secrets.token_urlsafe(32)
+            exp = time.time() + 3600
+            db = get_db()
+            db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+            db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso()))
+            db.commit()
+            db.close()
+            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html#token={urllib.parse.quote(token)}"
+            mail_result = send_email(email, "Reset your Cape Oreo password", f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message.")
             if not mail_result.get("email_sent"):
-                print("[email] password_reset_send_failed provider=%s reason=%s" % (
-                    mail_result.get("provider", "unknown"),
-                    str(mail_result.get("reason", "unspecified"))[:400]
-                ), flush=True)
+                print("[email] password_reset_send_failed provider=%s reason=%s" % (mail_result.get("provider", "unknown"), str(mail_result.get("reason", "unspecified"))[:400]), flush=True)
                 db = get_db()
-                db.execute("DELETE FROM password_resets WHERE token=?", (token,))
+                db.execute("DELETE FROM password_resets WHERE token=?", (token_digest(token),))
                 db.commit()
                 db.close()
             else:
-                print("[email] password_reset_accepted provider=%s message_id_present=%s" % (
-                    mail_result.get("provider", "unknown"),
-                    bool(mail_result.get("provider_message_id"))
-                ), flush=True)
+                print("[email] password_reset_accepted provider=%s message_id_present=%s" % (mail_result.get("provider", "unknown"), bool(mail_result.get("provider_message_id"))), flush=True)
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
 
     def _reset(self, body):
         if rate_limited(self._ip(), "reset_password", 10, 3600):
             return self._json(429, {"error": "Too many password reset attempts. Request a fresh link later."})
-        token = str(body.get("token","")); pw = str(body.get("password",""))
-        if not token or len(pw) < 8: return self._json(400, {"error": "Token and 8+ character password required"})
-        # Consume the reset token atomically to prevent concurrent replay.
+        token = str(body.get("token", "") or "")
+        pw = str(body.get("password", "") or "")
+        if not token or len(token) > 512 or len(pw) < 12 or len(pw) > 256:
+            return self._json(400, {"error": "Token and a 12–256 character password are required"})
         db = get_db()
-        row = db.execute("DELETE FROM password_resets WHERE token=? AND expires_at>=? RETURNING email", (token, time.time())).fetchone()
+        row = db.execute("DELETE FROM password_resets WHERE token IN (?,?) AND expires_at>=? RETURNING email", (token_digest(token), token, time.time())).fetchone()
         if not row:
             db.close()
             return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"]))
+        db.execute("UPDATE users SET password_hash=?, auth_version=COALESCE(auth_version,2)+1, updated_at=? WHERE email=?", (hash_password(pw), now_iso(), row["email"]))
         db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
         db.commit()
         db.close()
