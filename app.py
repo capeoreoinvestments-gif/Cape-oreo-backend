@@ -1981,7 +1981,7 @@ class H(BaseHTTPRequestHandler):
                 _cur = str(body.get("current_password", "") or "")
                 _new = str(body.get("new_password", "") or "")
                 if _nm and len(_nm) < 2: return self._json(400, {"error": "Name must be at least 2 characters"})
-                if _new and len(_new) < 8: return self._json(400, {"error": "New password must be at least 8 characters"})
+                if _new and (len(_new) < 12 or len(_new) > 256): return self._json(400, {"error": "New password must be between 12 and 256 characters"})
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone()
                 if not _u: db.close(); return self._json(404, {"error": "User not found"})
                 if _new:
@@ -2005,8 +2005,11 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); _u = db.execute("SELECT * FROM users WHERE email=?", (_em,)).fetchone(); db.close()
                 if not _u: return self._json(200, {"ok": True, "message": "If an account exists, a verification link was sent."})
                 if _u["email_verified"]: return self._json(200, {"ok": True, "message": "Email already verified."})
-                _tok = secrets.token_urlsafe(32); db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok, time.time()+24*3600, now_iso())); db.commit(); db.close()
-                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
+                if rate_limited(self._ip(), "resend_verification_alias", 5, 3600):
+                    return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+                _tok = secrets.token_urlsafe(32); _tok_key = token_digest(_tok)
+                db = get_db(); db.execute("DELETE FROM email_verifications WHERE email=?", (_em,)); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (_em, _tok_key, time.time()+24*3600, now_iso())); db.commit(); db.close()
+                _emr = send_email(_em, "Verify your Cape Oreo account", f"Verify your account: {FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(_tok)}\n\nExpires in 24 hours.")
                 return self._json(200, {"ok": True, "email_sent": _emr.get("email_sent"), "message": "Verification link sent."})
             # Generic collections
             if path.startswith("/api/collection/"):
@@ -2220,76 +2223,121 @@ class H(BaseHTTPRequestHandler):
 
     def _register(self, body):
         ip = self._ip()
-        if rate_limited(ip, "register", 10, 3600): return self._json(429, {"error": "Too many registrations from this address. Try again later."})
-        name = str(body.get("name","")).strip(); email = str(body.get("email","")).lower().strip()
-        pw = str(body.get("password","") or body.get("passwordHash","") or "")
-        # Frontend may send plain password (correct) or a hash - if it looks like a hash, reject and ask for plain
-        if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw): return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
-        if len(name) < 2: return self._json(400, {"error": "Name required"})
-        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        if len(pw) < 8: return self._json(400, {"error": "Password must be 8+ characters"})
-        if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
-        # Anti-self-referral: referral code must not belong to the same email
-        _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
+        if rate_limited(ip, "register", 10, 3600):
+            return self._json(429, {"error": "Too many registrations from this address. Try again later."})
+        name = str(body.get("name", "")).strip()
+        email = str(body.get("email", "")).lower().strip()
+        pw = str(body.get("password", "") or body.get("passwordHash", "") or "")
+        if len(pw) >= 64 and re.match(r"^[0-9a-f]{64}$", pw):
+            return self._json(400, {"error": "Send plain password over HTTPS. Do not send a hash from the browser."})
+        if len(name) < 2 or len(name) > 120:
+            return self._json(400, {"error": "Name must be between 2 and 120 characters"})
+        if len(email) > 254 or not re.match(r"\S+@\S+\.\S+", email):
+            return self._json(400, {"error": "Valid email required"})
+        if len(pw) < 12 or len(pw) > 256:
+            return self._json(400, {"error": "Password must be between 12 and 256 characters"})
+        if not self._captcha_ok(body):
+            return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
+        _ref_code = str(body.get("referralCode", "") or body.get("referredByCode", "") or "").strip().upper()
         if _ref_code and _ref_code != "NONE":
-            _dbx = get_db(); _ro = _dbx.execute("SELECT email FROM users WHERE referral_code=?", (_ref_code,)).fetchone(); _dbx.close()
-            if _ro and _ro["email"] == email: return self._json(400, {"error": "Self-referral is not allowed"})
-            if not _ro and _ref_code: pass  # unknown code -> still allow, stored as-is, validated separately
-        if not body.get("terms_accepted"): return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
-        if not body.get("age_confirmed"): return self._json(422, {"error": "You must confirm you are 18+"})
-        plan = str(body.get("plan","Growth")); ref_by = str(body.get("referralCode","") or body.get("referredByCode","") or "NONE")
+            _dbx = get_db()
+            _ro = _dbx.execute("SELECT email FROM users WHERE referral_code=?", (_ref_code,)).fetchone()
+            _dbx.close()
+            if _ro and _ro["email"] == email:
+                return self._json(400, {"error": "Self-referral is not allowed"})
+        if not body.get("terms_accepted"):
+            return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
+        if not body.get("age_confirmed"):
+            return self._json(422, {"error": "You must confirm you are 18+"})
+        plan = str(body.get("plan", "Growth"))
+        ref_by = str(body.get("referralCode", "") or body.get("referredByCode", "") or "NONE")
         status = "Success"
-        db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
-        if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
-        uid = "u-" + secrets.token_hex(8); code = "CAPE-" + secrets.token_hex(4).upper()
-        db.execute("INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction","")), now_iso()))
-        db.commit(); db.close()
-        # Verification email
-        token = secrets.token_urlsafe(32); exp = time.time()+24*3600
-        db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso())); db.commit(); db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        db = get_db()
+        existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
+        if existing:
+            db.close()
+            return self._json(409, {"error": "Account already exists. Try login."})
+        uid = "u-" + secrets.token_hex(8)
+        code = "CAPE-" + secrets.token_hex(4).upper()
+        db.execute(
+            "INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction", "")), now_iso())
+        )
+        db.commit()
+        db.close()
+        token = secrets.token_urlsafe(32)
+        token_key = token_digest(token)
+        exp = time.time() + 24 * 3600
+        db = get_db()
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_key, exp, now_iso()))
+        db.commit()
+        db.close()
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nNo return is promised. Review the written terms and risk disclosure before making a decision.")
         if status == "Success":
-            # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
-        try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
-        except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
+        try:
+            self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
+        except Exception:
+            pass
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason", ""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
-        # v12: login rate limit is 10 per 5 min per IP, ABOVE the 5-fail lockout, so lockout (423) is the one the user sees after 5 wrong passwords.
-        if rate_limited(ip, "login", 10, 300): return self._json(429, {"error": "Too many login attempts. Try again in 5 minutes."})
-        _em0 = str(body.get("email","")).lower().strip()
-        if _em0 and self._is_locked(_em0):
+        if rate_limited(ip, "login", 10, 300):
+            return self._json(429, {"error": "Too many login attempts. Try again in 5 minutes."})
+        email = str(body.get("email", "")).lower().strip()
+        pw = str(body.get("password", "") or "")
+        if not email or not pw:
+            return self._json(400, {"error": "Email and password required"})
+        if len(email) > 254 or len(pw) > 256:
+            return self._json(400, {"error": "Email or password is too long"})
+        if not JWT_SECRET:
+            return self._json(503, {"error": "JWT_SECRET env is required on Render"})
+        if self._is_locked(email):
             return self._json(423, {"error": "Account locked after too many failed logins. Try again in 15 minutes."})
-        email = str(body.get("email","")).lower().strip(); pw = str(body.get("password","") or "")
-        if not email or not pw: return self._json(400, {"error": "Email and password required"})
-        if not JWT_SECRET: return self._json(503, {"error": "JWT_SECRET env is required on Render"})
-        db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
+        db = get_db()
+        row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        db.close()
         if not row or not verify_password(pw, row["password_hash"]):
             try:
-                db2 = get_db(); db2.execute("INSERT INTO failed_logins (id,email,ip,created_at) VALUES (?,?,?,?)", ("fl-" + secrets.token_hex(8), email, ip, now_iso())); db2.commit(); db2.close()
+                db2 = get_db()
+                db2.execute("INSERT INTO failed_logins (id,email,ip,created_at) VALUES (?,?,?,?)", ("fl-" + secrets.token_hex(8), email, ip, now_iso()))
+                db2.commit()
+                db2.close()
                 self._audit(email, "login_failed", email, "Failed login", ip)
-            except Exception: pass
+            except Exception:
+                pass
             return self._json(401, {"error": "Incorrect email or password"})
         self._clear_failed_logins(email)
+        if password_hash_needs_upgrade(row["password_hash"]):
+            _upgrade_db = None
+            try:
+                _upgrade_db = get_db()
+                _upgrade_db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(pw), now_iso(), email))
+                _upgrade_db.commit()
+            except Exception:
+                pass
+            finally:
+                try:
+                    if _upgrade_db: _upgrade_db.close()
+                except Exception:
+                    pass
         if not bool(row["email_verified"]):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
-        if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
-        if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
-        token = make_token(email)
+        if row["status"] == "Deactivated":
+            return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
+        if row["status"] in ("Pending", "Rejected"):
+            return self._json(403, {"error": "This account is inactive. Contact support."})
+        token = make_token(email, int(row["auth_version"] or 2))
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
-        # Generic response prevents account enumeration. Only unverified accounts
-        # receive a fresh link; old outstanding tokens are invalidated.
         ip = self._ip()
         if rate_limited(ip, "resend_verification", 5, 3600):
             return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         email = str(body.get("email", "")).lower().strip()
-        if not re.match(r"\S+@\S+\.\S+", email):
+        if len(email) > 254 or not re.match(r"\S+@\S+\.\S+", email):
             return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         db = get_db()
         row = db.execute("SELECT name, email_verified FROM users WHERE email=?", (email,)).fetchone()
@@ -2297,63 +2345,83 @@ class H(BaseHTTPRequestHandler):
             db.close()
             return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
         token = secrets.token_urlsafe(32)
+        token_key = token_digest(token)
         exp = time.time() + 24 * 3600
         db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
-        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token, exp, now_iso()))
+        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_key, exp, now_iso()))
         db.commit()
         db.close()
-        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html?token={urllib.parse.quote(token)}"
+        link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.")
         if not sent.get("email_sent"):
             return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
         return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link has been sent."})
 
     def _verify_email(self, body):
-        token = str(body.get("token","") or body.get("token", ""))
-        # Also accept ?token= in query via body token only - frontend sends token
-        if not token: return self._json(400, {"error": "Token required"})
-        db = get_db(); row = db.execute("SELECT * FROM email_verifications WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET email_verified=1 WHERE email=?", (row["email"],)); db.execute("DELETE FROM email_verifications WHERE token=?", (token,)); db.commit(); db.close()
+        if rate_limited(self._ip(), "verify_email", 20, 3600):
+            return self._json(429, {"error": "Too many verification attempts. Try again later."})
+        token = str(body.get("token", "") or "")
+        if not token:
+            return self._json(400, {"error": "Token required"})
+        token_key = token_digest(token)
+        db = get_db()
+        row = db.execute("SELECT * FROM email_verifications WHERE token IN (?,?)", (token_key, token)).fetchone()
+        if not row or row["expires_at"] < time.time():
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET email_verified=1 WHERE email=?", (row["email"],))
+        db.execute("DELETE FROM email_verifications WHERE token=?", (row["token"],))
+        db.commit()
+        db.close()
         return self._json(200, {"ok": True, "email": row["email"], "verified": True})
 
     def _forgot(self, body):
-        email = str(body.get("email","")).lower().strip()
-        if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
-        db = get_db(); exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone(); db.close()
-        # Always return ok to avoid leaking which emails exist
+        email = str(body.get("email", "")).lower().strip()
+        if rate_limited(self._ip(), "forgot_password", 5, 3600):
+            return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
+        if len(email) > 254 or not re.match(r"\S+@\S+\.\S+", email):
+            return self._json(400, {"error": "Valid email required"})
+        db = get_db()
+        exists = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
+        db.close()
         if exists:
-            token = secrets.token_urlsafe(32); exp = time.time()+3600
-            db = get_db(); db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?) ON CONFLICT (token) DO UPDATE SET email=EXCLUDED.email, expires_at=EXCLUDED.expires_at, created_at=EXCLUDED.created_at", (email, token, exp, now_iso())); db.commit(); db.close()
-            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html?token={urllib.parse.quote(token)}"
-            mail_result = send_email(
-                email,
-                "Reset your Cape Oreo password",
-                f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message."
-            )
-            # Never log reset links, tokens, recipient addresses, or OAuth credentials.
+            token = secrets.token_urlsafe(32)
+            token_key = token_digest(token)
+            exp = time.time() + 3600
+            db = get_db()
+            db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+            db.execute("INSERT INTO password_resets (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_key, exp, now_iso()))
+            db.commit()
+            db.close()
+            link = f"{FRONTEND_URL.rstrip('/')}/reset-password.html#token={urllib.parse.quote(token)}"
+            mail_result = send_email(email, "Reset your Cape Oreo password", f"Hello,\n\nWe received a request to reset the password for your Cape Oreo account.\n\nUse this secure link to choose a new password (expires in 1 hour):\n{link}\n\nIf you did not request this, you can safely ignore this message.")
             if not mail_result.get("email_sent"):
-                print("[email] password_reset_send_failed provider=%s reason=%s" % (
-                    mail_result.get("provider", "unknown"),
-                    str(mail_result.get("reason", "unspecified"))[:400]
-                ), flush=True)
+                print("[email] password_reset_send_failed provider=%s reason=%s" % (mail_result.get("provider", "unknown"), str(mail_result.get("reason", "unspecified"))[:400]), flush=True)
                 db = get_db()
-                db.execute("DELETE FROM password_resets WHERE token=?", (token,))
+                db.execute("DELETE FROM password_resets WHERE token=?", (token_key,))
                 db.commit()
                 db.close()
             else:
-                print("[email] password_reset_accepted provider=%s message_id_present=%s" % (
-                    mail_result.get("provider", "unknown"),
-                    bool(mail_result.get("provider_message_id"))
-                ), flush=True)
+                print("[email] password_reset_accepted provider=%s message_id_present=%s" % (mail_result.get("provider", "unknown"), bool(mail_result.get("provider_message_id"))), flush=True)
         return self._json(200, {"ok": True, "message": "If an account exists, a reset link was sent."})
 
     def _reset(self, body):
-        token = str(body.get("token","")); pw = str(body.get("password",""))
-        if not token or len(pw) < 8: return self._json(400, {"error": "Token and 8+ character password required"})
-        db = get_db(); row = db.execute("SELECT * FROM password_resets WHERE token=?", (token,)).fetchone()
-        if not row or row["expires_at"] < time.time(): db.close(); return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"])); db.execute("DELETE FROM password_resets WHERE token=?", (token,)); db.commit(); db.close()
+        if rate_limited(self._ip(), "reset_password", 10, 3600):
+            return self._json(429, {"error": "Too many reset attempts. Try again later."})
+        token = str(body.get("token", ""))
+        pw = str(body.get("password", ""))
+        if not token or len(pw) < 12 or len(pw) > 256:
+            return self._json(400, {"error": "Token and a 12-256 character password are required"})
+        token_key = token_digest(token)
+        db = get_db()
+        row = db.execute("SELECT * FROM password_resets WHERE token IN (?,?)", (token_key, token)).fetchone()
+        if not row or row["expires_at"] < time.time():
+            db.close()
+            return self._json(400, {"error": "Invalid or expired token"})
+        db.execute("UPDATE users SET password_hash=?, auth_version=COALESCE(auth_version,2)+1, updated_at=? WHERE email=?", (hash_password(pw), now_iso(), row["email"]))
+        db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
+        db.commit()
+        db.close()
         self._clear_failed_logins(row["email"])
         return self._json(200, {"ok": True})
 
