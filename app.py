@@ -223,7 +223,7 @@ def init_db():
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
       status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
-      created_at TEXT, updated_at TEXT
+      auth_version INTEGER NOT NULL DEFAULT 0, created_at TEXT, updated_at TEXT
     );
     CREATE TABLE IF NOT EXISTS ledger_entries (
       id TEXT PRIMARY KEY, email TEXT NOT NULL, type TEXT NOT NULL, amount REAL NOT NULL,
@@ -305,6 +305,7 @@ def init_db():
     """)
     # Safe additive migrations for existing persistent Render databases.
     for _table, _column, _definition in (
+        ("users", "auth_version", "INTEGER NOT NULL DEFAULT 0"),
         ("deposits", "expected_wallet", "TEXT"),
         ("deposits", "verification_note", "TEXT"),
         ("deposits", "verified_by_owner", "INTEGER DEFAULT 0"),
@@ -366,14 +367,25 @@ def verify_password(pw, stored):
         return False
 
 # --- Tokens: HMAC signed, 7 day expiry ---
-def make_token(email):
+def make_token(email, auth_version=0):
     key = _active_signing_key()
     if not key:
         raise RuntimeError("JWT_SECRET env is required")
     exp = int(time.time()) + 7*24*3600
-    payload = f"{email}.{exp}"
+    version = max(0, int(auth_version or 0))
+    payload = f"{email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
+
+def token_auth_version(token):
+    try:
+        parts = str(token or "").rsplit(".", 3)
+        if len(parts) == 4:
+            return max(0, int(parts[2]))
+        # Existing pre-migration tokens represent version zero.
+        return 0 if len(str(token or "").rsplit(".", 2)) == 3 else -1
+    except (TypeError, ValueError):
+        return -1
 
 # Owner access uses a short-lived server-signed session, never the reusable passcode hash.
 OWNER_SESSION_TTL = 15 * 60
@@ -408,14 +420,24 @@ def verify_owner_token(token):
         return False
 
 def verify_token(token):
-    # v12: try active key first, then every stored key + env, so rotation does not kill live sessions.
+    # Supports legacy version-zero sessions while signing all new tokens with
+    # an explicit per-user auth_version claim.
     try:
-        email, exp, sig = token.rsplit(".", 2)
+        parts = str(token or "").rsplit(".", 3)
+        if len(parts) == 4:
+            email, exp, version_text, sig = parts
+            version = int(version_text)
+            if version < 0:
+                return None
+            payload = f"{email}.{exp}.{version}"
+        else:
+            email, exp, sig = str(token or "").rsplit(".", 2)
+            payload = f"{email}.{exp}"
         exp_i = int(exp)
         if exp_i < time.time():
             return None
         for key in _get_signing_keys():
-            expect = hmac.new(key.encode(), f"{email}.{exp}".encode(), hashlib.sha256).hexdigest()
+            expect = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
             if hmac.compare_digest(expect, sig):
                 return email.lower()
         return None
@@ -785,14 +807,20 @@ class H(BaseHTTPRequestHandler):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
             return None
-        email = verify_token(h[7:].strip())
+        token = h[7:].strip()
+        email = verify_token(token)
         if not email:
+            return None
+        token_version = token_auth_version(token)
+        if token_version < 0:
             return None
         try:
             db = get_db()
-            row = db.execute("SELECT email_verified,status FROM users WHERE email=?", (email,)).fetchone()
+            row = db.execute("SELECT email_verified,status,auth_version FROM users WHERE email=?", (email,)).fetchone()
             db.close()
-            if not row or not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
+            if not row or int(row["auth_version"] or 0) != token_version:
+                return None
+            if not bool(row["email_verified"]) or row["status"] in ("Deactivated", "Pending", "Rejected"):
                 return None
             return email
         except Exception:
@@ -1928,7 +1956,7 @@ class H(BaseHTTPRequestHandler):
                 if _new:
                     if not _cur or not verify_password(_cur, _u["password_hash"]):
                         db.close(); return self._json(401, {"error": "Current password is incorrect"})
-                    db.execute("UPDATE users SET password_hash=?, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
+                    db.execute("UPDATE users SET password_hash=?, auth_version=COALESCE(auth_version,0)+1, updated_at=? WHERE email=?", (hash_password(_new), now_iso(), _em))
                 if _nm:
                     db.execute("UPDATE users SET name=?, updated_at=? WHERE email=?", (_nm, now_iso(), _em))
                 db.commit()
@@ -2218,7 +2246,7 @@ class H(BaseHTTPRequestHandler):
             return self._json(403, {"error": "Email verification required. Open the verification link sent to your email before signing in.", "code": "EMAIL_NOT_VERIFIED"})
         if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
         if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
-        token = make_token(email)
+        token = make_token(email, int(row["auth_version"] or 0))
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
@@ -2303,7 +2331,7 @@ class H(BaseHTTPRequestHandler):
         if not row:
             db.close()
             return self._json(400, {"error": "Invalid or expired token"})
-        db.execute("UPDATE users SET password_hash=? WHERE email=?", (hash_password(pw), row["email"]))
+        db.execute("UPDATE users SET password_hash=?, auth_version=COALESCE(auth_version,0)+1 WHERE email=?", (hash_password(pw), row["email"]))
         db.execute("DELETE FROM password_resets WHERE email=?", (row["email"],))
         db.commit()
         db.close()
