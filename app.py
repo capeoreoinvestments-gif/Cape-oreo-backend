@@ -30,7 +30,7 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math
 import psycopg
 from argon2 import PasswordHasher
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -161,6 +161,48 @@ RATE_CLEANUP_LAST = 0  # bounded periodic cleanup of persistent PostgreSQL bucke
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
+
+
+def validate_editor_plans(plans):
+    """Validate the complete owner-supplied plan set before replacing stored rows."""
+    if not isinstance(plans, list) or not plans:
+        raise ValueError("At least one valid plan is required; existing plans were not changed.")
+    normalized = []
+    seen_names = set()
+    for index, plan in enumerate(plans, start=1):
+        if not isinstance(plan, dict):
+            raise ValueError(f"Plan {index} must be an object.")
+        name = str(plan.get("name", "") or "").strip()
+        if not name or len(name) > 80:
+            raise ValueError(f"Plan {index} needs a name of 1–80 characters.")
+        name_key = name.casefold()
+        if name_key in seen_names:
+            raise ValueError("Plan names must be unique.")
+        seen_names.add(name_key)
+        try:
+            minimum = float(plan.get("min", plan.get("min_deposit", 0)) or 0)
+        except (TypeError, ValueError):
+            raise ValueError(f"Plan {index} has an invalid lower reference value.")
+        if not math.isfinite(minimum) or minimum <= 0:
+            raise ValueError(f"Plan {index} lower reference value must be a positive number.")
+        maximum_raw = plan.get("max")
+        maximum = None
+        if maximum_raw not in (None, ""):
+            try:
+                maximum = float(maximum_raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"Plan {index} has an invalid upper reference value.")
+            if not math.isfinite(maximum) or maximum <= minimum:
+                raise ValueError(f"Plan {index} upper reference value must be greater than its lower value.")
+        normalized.append({
+            "name": name,
+            "min": minimum,
+            "max": maximum,
+            "min_deposit": minimum,
+            "target_return": str(plan.get("roi", plan.get("target_return", "No fixed return promised")) or "No fixed return promised")[:120],
+            "duration": str(plan.get("duration", "") or "")[:80],
+        })
+    return normalized
 
 class HybridRow(dict):
     """Mapping row with both column-name and integer indexing."""
@@ -1500,6 +1542,12 @@ class H(BaseHTTPRequestHandler):
                 if not _ok: return self._json(401, _err)
                 _snap = body.get("snapshot") or body.get("settings") or {}
                 if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
+                _validated_editor_plans = None
+                if "editorPlans" in _snap:
+                    try:
+                        _validated_editor_plans = validate_editor_plans(_snap.get("editorPlans"))
+                    except ValueError as _plan_error:
+                        return self._json(400, {"ok": False, "error": str(_plan_error)})
                 try:
                     _db2 = get_db()
                     _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone()
@@ -1545,24 +1593,22 @@ class H(BaseHTTPRequestHandler):
                         _merged["wallets"] = _snap["depositWallets"]
                     # Persist editor plans to the canonical plans table as well as the public snapshot.
                     _plan_count = None
-                    if isinstance(_snap.get("editorPlans"), list):
+                    if _validated_editor_plans is not None:
                         _dbp = get_db()
-                        _dbp.execute("DELETE FROM plans")
-                        for _p in _snap.get("editorPlans", []):
-                            if not isinstance(_p, dict): continue
-                            _name = str(_p.get("name", "") or "").strip()[:80]
-                            if not _name: continue
-                            try: _min = max(0, float(_p.get("min", _p.get("min_deposit", 0)) or 0))
-                            except Exception: _min = 0
-                            _roi = str(_p.get("roi", _p.get("target_return", "")) or "")[:120]
-                            _duration = str(_p.get("duration", "") or "")[:80]
-                            _dbp.execute(
-                                "INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)",
-                                ("plan-" + secrets.token_hex(4), _name, _min, _roi, _duration, now_iso())
-                            )
-                        _plan_count = int(_dbp.execute("SELECT COUNT(*) c FROM plans WHERE active=1").fetchone()["c"])
-                        _dbp.commit()
-                        _dbp.close()
+                        try:
+                            _dbp.execute("DELETE FROM plans")
+                            for _p in _validated_editor_plans:
+                                _dbp.execute(
+                                    "INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)",
+                                    ("plan-" + secrets.token_hex(4), _p["name"], _p["min_deposit"], _p["target_return"], _p["duration"], now_iso())
+                                )
+                            _plan_count = int(_dbp.execute("SELECT COUNT(*) c FROM plans WHERE active=1").fetchone()["c"])
+                            _dbp.commit()
+                        except Exception:
+                            _dbp.rollback()
+                            raise
+                        finally:
+                            _dbp.close()
 
                     # Import editor payout rows only as historical receipts. Never mark them verified.
                     _receipt_created = 0
@@ -1782,17 +1828,29 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "valid": True, "message": "Referral code is valid"})
             # ---- UPGRADE 7: Plans ----
             if path == "/api/plans" and method == "GET":
-                db = get_db(); _rows = db.execute("SELECT name,min_deposit,target_return,duration FROM plans WHERE active=1 ORDER BY min_deposit").fetchall(); db.close()
-                return self._json(200, {"ok": True, "plans": [{"name": r["name"]} for r in _rows]})
+                db = get_db()
+                _rows = db.execute("SELECT id,name,min_deposit,target_return,duration,active FROM plans WHERE active=1 ORDER BY min_deposit").fetchall()
+                db.close()
+                return self._json(200, {"ok": True, "plans": [dict(r) for r in _rows]})
             if path == "/api/plans" and method == "POST":
                 _ok, _err = self._require_owner(body)
                 if not _ok: return self._json(401, _err)
-                _plans = body.get("plans")
-                if not isinstance(_plans, list): return self._json(400, {"error": "plans list required"})
-                db = get_db(); db.execute("DELETE FROM plans"); 
-                for _p in _plans:
-                    db.execute("INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)", ("plan-" + secrets.token_hex(4), str(_p.get("name","")), float(_p.get("min_deposit",0) or 0), str(_p.get("target_return","")), str(_p.get("duration","")), now_iso()))
-                db.commit(); db.close(); self._audit("owner", "plans_update", "", f"Updated {len(_plans)} plans", self._ip())
+                try:
+                    _plans = validate_editor_plans(body.get("plans"))
+                except ValueError as _plan_error:
+                    return self._json(400, {"error": str(_plan_error)})
+                db = get_db()
+                try:
+                    db.execute("DELETE FROM plans")
+                    for _p in _plans:
+                        db.execute("INSERT INTO plans (id,name,min_deposit,target_return,duration,active,updated_at) VALUES (?,?,?,?,?,1,?)", ("plan-" + secrets.token_hex(4), _p["name"], _p["min_deposit"], _p["target_return"], _p["duration"], now_iso()))
+                    db.commit()
+                except Exception:
+                    db.rollback()
+                    raise
+                finally:
+                    db.close()
+                self._audit("owner", "plans_update", "", f"Updated {len(_plans)} plans", self._ip())
                 return self._json(200, {"ok": True, "count": len(_plans)})
             # ---- UPGRADE 8: Market status handled above (before generic market handler) ----
             # ---- UPGRADE 9: Admin ----
