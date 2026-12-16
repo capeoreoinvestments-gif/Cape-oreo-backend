@@ -90,7 +90,7 @@ class SelfServiceRegistrationTests(unittest.TestCase):
         self.assertEqual(result[0], 201)
         self.assertEqual(result[1]["status"], "Success")
         user_insert = next(call for call in user_db.calls if call[0].startswith("INSERT INTO users"))
-        self.assertEqual(user_insert[1][8], "Success")
+        self.assertEqual(user_insert[1][7], "Success")
         self.assertTrue(any(call[0].startswith("INSERT INTO email_verifications") for call in verification_db.calls))
         self.assertTrue(user_db.committed)
         self.assertTrue(verification_db.committed)
