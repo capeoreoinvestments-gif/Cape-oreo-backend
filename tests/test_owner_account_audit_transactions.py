@@ -89,6 +89,20 @@ class OwnerRequest:
     def _ip(self):
         return "127.0.0.1"
 
+    def _audit_in_transaction(self, db, actor, action, target, detail, ip=""):
+        db.execute(
+            "INSERT INTO audit_log (id,actor,action,target,detail,ip,created_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                "aud-test",
+                str(actor or ""),
+                str(action or ""),
+                str(target or ""),
+                str(detail or "")[:2000],
+                str(ip or ""),
+                "2026-12-16T00:00:00+00:00",
+            ),
+        )
+
     def _json(self, status, payload):
         result = (status, payload)
         self.responses.append(result)
