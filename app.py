@@ -2156,6 +2156,10 @@ class H(BaseHTTPRequestHandler):
             if path.startswith("/api/collection/"):
                 return self._collection(method, path, body, query)
             return self._json(404, {"error": "Not found", "path": path})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # A client or platform health probe may close the socket before the
+            # response is written. Do not try to send a second 500 response.
+            return None
         except ValueError as e:
             message = str(e)
             return self._json(413 if "too large" in message.lower() else 400, {"error": message})
