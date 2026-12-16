@@ -233,7 +233,7 @@ def _postgres_conninfo():
 class PostgresConnection:
     """Small compatibility layer for existing handlers, backed only by PostgreSQL."""
     def __init__(self):
-        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode="require", application_name="cape-oreo-investing")
+        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode="require", options="-c statement_timeout=30000 -c lock_timeout=5000", application_name="cape-oreo-investing")
         self._last_changes = 0
     def execute(self, sql, params=()):
         statement = sql.strip()
@@ -247,8 +247,14 @@ class PostgresConnection:
         self._last_changes = max(cursor.rowcount, 0)
         return cursor
     def executescript(self, sql):
+        # Execute schema statements individually. Supabase transaction poolers and
+        # PostgreSQL simple-query multi-statement batches can behave unpredictably
+        # during startup; one statement per round trip also makes failures precise.
         cursor = self.conn.cursor()
-        cursor.execute(sql, prepare=False)
+        for statement in sql.split(";"):
+            statement = statement.strip()
+            if statement:
+                cursor.execute(statement, prepare=False)
         return cursor
     @property
     def total_changes(self): return self._last_changes
@@ -2789,7 +2795,9 @@ class H(BaseHTTPRequestHandler):
             return self._json(502, {"error": f"Market upstream failed: {type(e).__name__}: {e}", "upstream_status": _upstream_status, "upstream_detail": _upstream_detail[:300], "fallback": "Showing last known prices in frontend"})
 
 if __name__ == "__main__":
+    print(f"Cape Oreo backend startup: validating PostgreSQL schema on port {PORT}", flush=True)
     init_db()
+    print("Cape Oreo backend startup: PostgreSQL schema ready", flush=True)
     # v12.1: NO runtime override of compute_balances. The function above already includes
     # withdrawal ledger entries (negative amounts) in deposits/total. The old override here
     # subtracted them a second time, so 1000 deposit - 600 withdrawal showed as -200 total.
