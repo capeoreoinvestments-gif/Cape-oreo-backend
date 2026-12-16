@@ -1,6 +1,9 @@
+import os
 import unittest
 from unittest.mock import Mock
 
+os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/test")
+import app
 from app import PostgresConnection
 
 
