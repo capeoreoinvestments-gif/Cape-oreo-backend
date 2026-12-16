@@ -914,6 +914,25 @@ class H(BaseHTTPRequestHandler):
             db = get_db(); db.execute("INSERT INTO audit_log (id,actor,action,target,detail,ip,created_at) VALUES (?,?,?,?,?,?,?)", ("aud-" + secrets.token_hex(8), str(actor or ""), str(action or ""), str(target or ""), str(detail or "")[:2000], str(ip or ""), now_iso())); db.commit(); db.close()
         except Exception:
             pass
+    def _audit_in_transaction(self, db, actor, action, target, detail, ip=""):
+        """Write a mandatory audit event inside the caller's database transaction.
+
+        Critical owner account actions use this instead of the best-effort _audit()
+        helper so an audit failure rolls back the corresponding account change.
+        This method deliberately does not commit or close the supplied connection.
+        """
+        db.execute(
+            "INSERT INTO audit_log (id,actor,action,target,detail,ip,created_at) VALUES (?,?,?,?,?,?,?)",
+            (
+                "aud-" + secrets.token_hex(8),
+                str(actor or ""),
+                str(action or ""),
+                str(target or ""),
+                str(detail or "")[:2000],
+                str(ip or ""),
+                now_iso(),
+            ),
+        )
     def _captcha_new(self):
         a = secrets.randbelow(9) + 1; b = secrets.randbelow(9) + 1
         cid = "cap-" + secrets.token_hex(8)
@@ -1317,11 +1336,26 @@ class H(BaseHTTPRequestHandler):
                 if not re.match(r"\S+@\S+\.\S+", email) or status not in ("Pending","Success","Rejected","Deactivated"):
                     return self._json(400, {"error": "Valid email and status Pending/Success/Rejected/Deactivated required"})
                 db = get_db()
-                cur = db.execute("UPDATE users SET status=?, session_version=COALESCE(session_version,0)+1, updated_at=? WHERE email=?", (status, now_iso(), email))
-                if cur.rowcount == 0:
-                    db.close(); return self._json(404, {"error": "User not found"})
-                db.commit(); db.close()
-                self._audit("owner", "account_status_changed", email, "Account status set to " + status, self._ip())
+                try:
+                    cur = db.execute(
+                        "UPDATE users SET status=?, session_version=COALESCE(session_version,0)+1, updated_at=? WHERE email=?",
+                        (status, now_iso(), email),
+                    )
+                    if cur.rowcount == 0:
+                        db.close()
+                        return self._json(404, {"error": "User not found"})
+                    self._audit_in_transaction(
+                        db, "owner", "account_status_changed", email,
+                        "Account status set to " + status, self._ip(),
+                    )
+                    db.commit()
+                except Exception:
+                    try:
+                        db.rollback()
+                    finally:
+                        db.close()
+                    raise
+                db.close()
                 return self._json(200, {"ok": True, "email": email, "status": status})
             # Permanent account deletion - owner only; exact-email confirmation is required.
             if path == "/api/admin/account/delete" and method == "POST":
@@ -1332,36 +1366,45 @@ class H(BaseHTTPRequestHandler):
                 if not valid_account_email(email): return self._json(400, {"error": "Valid email required"})
                 if confirmation != email: return self._json(400, {"error": "Type the exact account email to confirm permanent deletion"})
                 db = get_db()
-                user = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
-                if not user:
-                    db.close(); return self._json(404, {"error": "User not found"})
-                ticket_ids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (email,)).fetchall()]
-                for ticket_id in ticket_ids:
-                    db.execute("DELETE FROM support_replies WHERE ticket_id=?", (ticket_id,))
-                db.execute("DELETE FROM users WHERE email=?", (email,))
-                db.execute("DELETE FROM ledger_entries WHERE email=?", (email,))
-                db.execute("DELETE FROM deposits WHERE email=?", (email,))
-                db.execute("DELETE FROM withdrawals WHERE email=?", (email,))
-                db.execute("DELETE FROM contact_tickets WHERE email=?", (email,))
-                db.execute("DELETE FROM kyc_submissions WHERE email=?", (email,))
-                db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (email, email))
-                db.execute("DELETE FROM password_resets WHERE email=?", (email,))
-                db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
-                db.execute("DELETE FROM failed_logins WHERE email=?", (email,))
                 try:
+                    user = db.execute("SELECT id FROM users WHERE email=?", (email,)).fetchone()
+                    if not user:
+                        db.close()
+                        return self._json(404, {"error": "User not found"})
+                    ticket_ids = [r["id"] for r in db.execute("SELECT id FROM contact_tickets WHERE email=?", (email,)).fetchall()]
+                    for ticket_id in ticket_ids:
+                        db.execute("DELETE FROM support_replies WHERE ticket_id=?", (ticket_id,))
+                    db.execute("DELETE FROM users WHERE email=?", (email,))
+                    db.execute("DELETE FROM ledger_entries WHERE email=?", (email,))
+                    db.execute("DELETE FROM deposits WHERE email=?", (email,))
+                    db.execute("DELETE FROM withdrawals WHERE email=?", (email,))
+                    db.execute("DELETE FROM contact_tickets WHERE email=?", (email,))
+                    db.execute("DELETE FROM kyc_submissions WHERE email=?", (email,))
+                    db.execute("DELETE FROM referral_earnings WHERE referrer_email=? OR referred_email=?", (email, email))
+                    db.execute("DELETE FROM password_resets WHERE email=?", (email,))
+                    db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
+                    db.execute("DELETE FROM failed_logins WHERE email=?", (email,))
                     collection_rows = db.execute("SELECT id,data FROM collections").fetchall()
                     for collection_row in collection_rows:
                         try:
                             record = json.loads(collection_row["data"])
                             value = record.get("value", record) if isinstance(record, dict) else {}
-                            if isinstance(value, dict) and str(value.get("email","") or "").lower() == email:
-                                db.execute("DELETE FROM collections WHERE id=?", (collection_row["id"],))
-                        except Exception:
-                            pass
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            continue
+                        if isinstance(value, dict) and str(value.get("email","") or "").lower() == email:
+                            db.execute("DELETE FROM collections WHERE id=?", (collection_row["id"],))
+                    self._audit_in_transaction(
+                        db, "owner", "account_permanently_deleted", email,
+                        "Owner permanently deleted account and associated records", self._ip(),
+                    )
+                    db.commit()
                 except Exception:
-                    pass
-                db.commit(); db.close()
-                self._audit("owner", "account_permanently_deleted", email, "Owner permanently deleted account and associated records", self._ip())
+                    try:
+                        db.rollback()
+                    finally:
+                        db.close()
+                    raise
+                db.close()
                 return self._json(200, {"ok": True, "email": email, "deleted": True})
             # Deposit / Withdraw
             if path == "/api/deposit/request" and method == "POST":
