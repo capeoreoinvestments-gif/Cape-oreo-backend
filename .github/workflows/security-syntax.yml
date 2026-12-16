@@ -6,6 +6,7 @@ on:
       - "app.py"
       - "requirements.txt"
       - "tests/**"
+      - "supabase/migrations/**"
       - ".github/workflows/security-syntax.yml"
   push:
     branches: ["main", "security-hardening-2026-12"]
