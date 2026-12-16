@@ -6,7 +6,7 @@ Deploy on Render as a Python Web Service, Start Command: python backend/app.py
 FIXES vs old file:
 - ONE canonical backend. Frontend "actions" calls translate to /api/collection/* here.
 - No hardcoded owner passcode. Owner auth requires OWNER_HASH or OWNER_PASSCODE env. No default.
-- Passwords: PBKDF2-HMAC-SHA256 with per-user salt, never unsalted SHA-256, never in localStorage.
+- Passwords: Argon2id for new passwords; legacy PBKDF2-HMAC-SHA256 hashes are upgraded after successful login. Never store passwords in browser storage.
 - Ledger is truth: balances are COMPUTED from ledger_entries. Direct balance writes are rejected.
 - No settings-without-ownerHash bypass. /api/settings and /api/wallets require owner.
 - Rate limiting on login/register. CORS allowlist. No secrets in frontend.
