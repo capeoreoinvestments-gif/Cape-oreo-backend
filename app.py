@@ -2640,6 +2640,15 @@ class H(BaseHTTPRequestHandler):
         # CoinGecko's Demo API key is optional, but when supplied it avoids anonymous-tier
         # throttling and is sent only to CoinGecko. Do not place this key in the browser.
         _market_headers = {"User-Agent": "1InvestorMarketData/1.0", "Accept": "application/json"}
+        if rest.startswith("yahoo"):
+            # Yahoo's chart endpoint rejects generic service-identifying user agents on
+            # some edge locations. Use a standard browser request profile; no cookies,
+            # credentials, or user data are sent.
+            _market_headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://finance.yahoo.com/",
+            }
         if rest.startswith("coingecko/"):
             _cg_key = (os.environ.get("COINGECKO_DEMO_API_KEY") or os.environ.get("COINGECKO_API_KEY") or "").strip()
             if _cg_key:
