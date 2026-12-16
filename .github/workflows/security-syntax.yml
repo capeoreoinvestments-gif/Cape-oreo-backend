@@ -14,6 +14,7 @@ on:
       - "app.py"
       - "requirements.txt"
       - "tests/**"
+      - "supabase/migrations/**"
       - ".github/workflows/security-syntax.yml"
 
 jobs:
@@ -28,5 +29,5 @@ jobs:
         run: pip install -r requirements.txt
       - name: Compile backend
         run: python -m py_compile app.py
-      - name: Run owner session security tests
+      - name: Run backend security regression tests
         run: python -m unittest discover -s tests -v
