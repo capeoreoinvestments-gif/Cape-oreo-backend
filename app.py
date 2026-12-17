@@ -912,7 +912,7 @@ class H(BaseHTTPRequestHandler):
         if method not in allowed_methods:
             return (405, "Method not allowed")
         origin = self.headers.get("Origin", "")
-        if not self._origin_is_trusted(origin):
+        if not H._origin_is_trusted(self, origin):
             return (403, "Request origin is not trusted")
         if method in {"POST", "PUT", "DELETE"}:
             fetch_site = (self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
@@ -937,7 +937,7 @@ class H(BaseHTTPRequestHandler):
 
     def _cors(self):
         origin = self.headers.get("Origin", "")
-        if origin and self._origin_is_trusted(origin):
+        if origin and H._origin_is_trusted(self, origin):
             self.send_header("Access-Control-Allow-Origin", origin.rstrip("/"))
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -959,7 +959,7 @@ class H(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self):
         self._request_id = secrets.token_hex(12)
-        rejection = self._request_guard("OPTIONS")
+        rejection = H._request_guard(self, "OPTIONS")
         if rejection:
             return self._json(rejection[0], {"error": rejection[1], "request_id": self._request_id})
         self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
@@ -1099,7 +1099,7 @@ class H(BaseHTTPRequestHandler):
 
     def _route(self, method):
         self._request_id = secrets.token_hex(12)
-        rejection = self._request_guard(method)
+        rejection = H._request_guard(self, method)
         if rejection:
             return self._json(rejection[0], {"error": rejection[1], "request_id": self._request_id})
         if len(self.path) > 4096 or any(ord(char) < 32 for char in self.path):
