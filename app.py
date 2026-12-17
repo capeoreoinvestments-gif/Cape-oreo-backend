@@ -890,12 +890,58 @@ def _mirror_collection_to_canonical(coll, val, idem_key=""):
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def _origin_is_trusted(self, origin):
+        if not origin:
+            return True
+        if origin == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("https", "http") or not parsed.netloc:
+                return False
+            if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
+                return False
+            canonical = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+            return canonical in {str(item).rstrip("/") for item in CORS_ORIGINS}
+        except (TypeError, ValueError):
+            return False
+
+    def _request_guard(self, method):
+        """Central fail-closed checks applied before any API route reads a body."""
+        allowed_methods = {"GET", "POST", "PUT", "DELETE", "OPTIONS"}
+        if method not in allowed_methods:
+            return (405, "Method not allowed")
+        origin = self.headers.get("Origin", "")
+        if not self._origin_is_trusted(origin):
+            return (403, "Request origin is not trusted")
+        if method in {"POST", "PUT", "DELETE"}:
+            fetch_site = (self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
+            if fetch_site == "cross-site":
+                return (403, "Cross-site state-changing requests are not allowed")
+        if method in {"POST", "PUT"}:
+            transfer_encoding = (self.headers.get("Transfer-Encoding", "") or "").strip().lower()
+            if transfer_encoding and transfer_encoding != "identity":
+                return (400, "Transfer-encoded request bodies are not supported")
+            raw_length = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_length)
+            except (TypeError, ValueError):
+                return (400, "Invalid Content-Length")
+            if length < 0:
+                return (400, "Invalid Content-Length")
+            if length > 1024 * 1024:
+                return (413, "Request body too large")
+            if length and (self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json"):
+                return (415, "Content-Type must be application/json")
+        return None
+
     def _cors(self):
         origin = self.headers.get("Origin", "")
-        if origin and origin in CORS_ORIGINS:
-            self.send_header("Access-Control-Allow-Origin", origin)
+        if origin and self._origin_is_trusted(origin):
+            self.send_header("Access-Control-Allow-Origin", origin.rstrip("/"))
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Token")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Vary", "Origin")
     def _security_headers(self):
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -904,6 +950,7 @@ class H(BaseHTTPRequestHandler):
         # Do not use includeSubDomains on the shared onrender.com or workers.dev domains.
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Request-ID", getattr(self, "_request_id", ""))
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
@@ -911,6 +958,10 @@ class H(BaseHTTPRequestHandler):
         self._security_headers()
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self):
+        self._request_id = secrets.token_hex(12)
+        rejection = self._request_guard("OPTIONS")
+        if rejection:
+            return self._json(rejection[0], {"error": rejection[1], "request_id": self._request_id})
         self.send_response(204); self._cors(); self._security_headers(); self.send_header("Content-Length", "0"); self.end_headers()
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -1047,6 +1098,12 @@ class H(BaseHTTPRequestHandler):
     def do_DELETE(self): self._route("DELETE")
 
     def _route(self, method):
+        self._request_id = secrets.token_hex(12)
+        rejection = self._request_guard(method)
+        if rejection:
+            return self._json(rejection[0], {"error": rejection[1], "request_id": self._request_id})
+        if len(self.path) > 4096 or any(ord(char) < 32 for char in self.path):
+            return self._json(400, {"error": "Invalid request target", "request_id": self._request_id})
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
