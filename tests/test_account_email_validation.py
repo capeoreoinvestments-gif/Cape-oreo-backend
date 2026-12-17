@@ -31,7 +31,8 @@ class AccountEmailValidationTests(unittest.TestCase):
                 self.assertFalse(backend.valid_account_email(email))
 
     def test_both_delete_routes_use_shared_validation(self):
-        source = open("app.py", encoding="utf-8").read()
+        with open("app.py", encoding="utf-8") as source_file:
+            source = source_file.read()
         self.assertIn('if not valid_account_email(email): return self._json(400, {"error": "Valid email required"})', source)
         self.assertIn('if not valid_account_email(_em): return self._json(400, {"error": "Valid email required"})', source)
         owner_start = source.index('if path == "/api/admin/account/delete"')
