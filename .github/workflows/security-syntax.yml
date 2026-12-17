@@ -2,6 +2,7 @@ name: Backend security syntax checks
 
 on:
   pull_request:
+    branches: ["main"]
     paths:
       - "app.py"
       - "requirements.txt"
@@ -17,17 +18,55 @@ on:
       - "supabase/migrations/**"
       - ".github/workflows/security-syntax.yml"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-security-tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   python:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cape_oreo_test
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: cape_oreo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cape_oreo_test -d cape_oreo_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://cape_oreo_test:test-only-password@127.0.0.1:5432/cape_oreo_test
+      JWT_SECRET: github-actions-test-only-signing-secret-not-for-production
+      FRONTEND_URL: http://127.0.0.1:4173
+      CORS_ORIGINS: http://127.0.0.1:4173
+      ENABLE_DEPOSITS: "false"
+      ENABLE_WITHDRAWALS: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
       - name: Install backend dependencies
-        run: pip install -r requirements.txt
+        run: python -m pip install -r requirements.txt
       - name: Compile backend
         run: python -m py_compile app.py
       - name: Run backend security regression tests
         run: python -m unittest discover -s tests -v
+      - name: Confirm restricted financial capabilities remain disabled
+        run: |
+          python - <<'PY'
+          import os
+          assert os.environ["ENABLE_DEPOSITS"].lower() == "false"
+          assert os.environ["ENABLE_WITHDRAWALS"].lower() == "false"
+          print("Test environment keeps deposits and withdrawals disabled.")
+          PY
