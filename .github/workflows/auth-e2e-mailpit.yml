@@ -1,0 +1,100 @@
+name: Isolated authentication E2E (PostgreSQL + Mailpit)
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "app.py"
+      - "requirements.txt"
+      - "tests/**"
+      - ".github/workflows/auth-e2e-mailpit.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - "app.py"
+      - "requirements.txt"
+      - "tests/**"
+      - ".github/workflows/auth-e2e-mailpit.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auth-e2e-mailpit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  auth-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cape_oreo_test
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: cape_oreo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cape_oreo_test -d cape_oreo_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mailpit:
+        image: axllent/mailpit:v1.27
+        ports:
+          - 1025:1025
+          - 8025:8025
+    env:
+      DATABASE_URL: postgresql://cape_oreo_test:test-only-password@127.0.0.1:5432/cape_oreo_test
+      DB_SSLMODE: disable
+      JWT_SECRET: github-actions-e2e-only-signing-secret-not-for-production
+      FRONTEND_URL: http://127.0.0.1:4173
+      CORS_ORIGINS: http://127.0.0.1:4173
+      EMAIL_PROVIDER: smtp
+      SMTP_HOST: 127.0.0.1
+      SMTP_PORT: "1025"
+      SMTP_USE_TLS: "false"
+      SMTP_USE_SSL: "false"
+      SMTP_FROM: no-reply@example.test
+      SUPPORT_EMAIL: support@example.test
+      ENABLE_DEPOSITS: "false"
+      ENABLE_WITHDRAWALS: "false"
+      AUTO_APPROVE: "false"
+      REQUIRE_OWNER_APPROVAL: "false"
+      PORT: "10000"
+      E2E_BASE_URL: http://127.0.0.1:10000
+      MAILPIT_API: http://127.0.0.1:8025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile backend
+        run: python -m py_compile app.py
+      - name: Start isolated backend
+        run: |
+          nohup python app.py > /tmp/cape-oreo-e2e.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:10000/api/health >/dev/null; then exit 0; fi
+            sleep 2
+          done
+          cat /tmp/cape-oreo-e2e.log
+          exit 1
+      - name: Run full synthetic authentication lifecycle
+        run: python tests/auth_e2e_mailpit.py
+      - name: Run backend regression suite
+        run: python -m unittest discover -s tests -v
+      - name: Confirm money movement and sensitive capabilities stay disabled
+        run: |
+          python - <<'PY'
+          import os
+          for key in ("ENABLE_DEPOSITS", "ENABLE_WITHDRAWALS", "AUTO_APPROVE", "REQUIRE_OWNER_APPROVAL"):
+              assert os.environ.get(key, "").lower() == "false", key
+          print("All restricted test flags remain disabled.")
+          PY

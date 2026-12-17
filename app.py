@@ -233,7 +233,7 @@ def _postgres_conninfo():
 class PostgresConnection:
     """Small compatibility layer for existing handlers, backed only by PostgreSQL."""
     def __init__(self):
-        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode="require", options="-c statement_timeout=30000 -c lock_timeout=5000", application_name="cape-oreo-investing")
+        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode=os.environ.get("DB_SSLMODE", "require"), options="-c statement_timeout=30000 -c lock_timeout=5000", application_name="cape-oreo-investing")
         self._last_changes = 0
     def execute(self, sql, params=()):
         statement = sql.strip()
