@@ -54,13 +54,31 @@ class CentralZeroTrustRequestGuardTests(unittest.TestCase):
             (403, "Request origin is not trusted"),
         )
 
-    def test_rejects_cross_site_state_changing_request(self):
+    def test_allows_cross_site_request_from_trusted_frontend(self):
+        self.assertIsNone(self.guard(
+            "POST",
+            Origin="https://1investor.capeoreoinvestments.workers.dev",
+            **{
+                "Sec-Fetch-Site": "cross-site",
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+            },
+        ))
+
+    def test_rejects_cross_site_request_without_origin(self):
+        self.assertEqual(
+            self.guard("DELETE", **{"Sec-Fetch-Site": "cross-site"}),
+            (403, "Cross-site state-changing requests are not allowed"),
+        )
+
+    def test_rejects_cross_site_request_from_untrusted_origin(self):
         self.assertEqual(
             self.guard(
-                "DELETE",
+                "POST",
+                Origin="https://attacker.example",
                 **{"Sec-Fetch-Site": "cross-site"},
             ),
-            (403, "Cross-site state-changing requests are not allowed"),
+            (403, "Request origin is not trusted"),
         )
 
     def test_rejects_unsupported_methods(self):

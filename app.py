@@ -916,7 +916,13 @@ class H(BaseHTTPRequestHandler):
             return (403, "Request origin is not trusted")
         if method in {"POST", "PUT", "DELETE"}:
             fetch_site = (self.headers.get("Sec-Fetch-Site", "") or "").strip().lower()
-            if fetch_site == "cross-site":
+            # The customer frontend is hosted on workers.dev while this API is
+            # hosted on onrender.com. Browser requests between those distinct
+            # sites are legitimately tagged cross-site. The exact Origin
+            # allowlist above is the authorization boundary: untrusted origins
+            # are rejected before this check. Still fail closed for a
+            # cross-site state-changing request that omits Origin entirely.
+            if fetch_site == "cross-site" and not origin:
                 return (403, "Cross-site state-changing requests are not allowed")
         if method in {"POST", "PUT"}:
             transfer_encoding = (self.headers.get("Transfer-Encoding", "") or "").strip().lower()
