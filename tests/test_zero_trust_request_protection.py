@@ -13,6 +13,9 @@ class Request:
     def __init__(self, **headers):
         self.headers = Headers(headers)
 
+    def _origin_is_trusted(self, origin):
+        return backend.H._origin_is_trusted(self, origin)
+
 
 class CentralZeroTrustRequestGuardTests(unittest.TestCase):
     def setUp(self):
