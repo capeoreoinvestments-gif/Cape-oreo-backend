@@ -8,7 +8,8 @@ import app as backend
 
 class SelfServiceAccountDeletionSecurityTests(unittest.TestCase):
     def test_delete_route_requires_exact_email_and_current_password(self):
-        source = open("app.py", encoding="utf-8").read()
+        with open("app.py", encoding="utf-8") as source_file:
+            source = source_file.read()
         start = source.index('if path == "/api/account/delete" and method == "POST":')
         end = source.index("# ", start + 5)
         route = source[start:end]
