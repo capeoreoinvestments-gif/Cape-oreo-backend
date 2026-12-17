@@ -67,6 +67,7 @@ status, registered = request("/api/register", "POST", {
     "captcha_id": challenge["captcha_id"],
     "captcha_answer": str(a+b),
     "terms_accepted": True,
+    "age_confirmed": True,
     "plan": "basic"
 })
 assert status == 201 and registered.get("ok"), f"registration failed: {status} {registered}"
