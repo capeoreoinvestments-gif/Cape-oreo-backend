@@ -923,7 +923,7 @@ class H(BaseHTTPRequestHandler):
             # are rejected before this check. Still fail closed for a
             # cross-site state-changing request that omits Origin entirely.
             if fetch_site == "cross-site" and not origin:
-                return (403, "Cross-site state-changing requests require a trusted Origin")
+                return (403, "Cross-site state-changing requests are not allowed")
         if method in {"POST", "PUT"}:
             transfer_encoding = (self.headers.get("Transfer-Encoding", "") or "").strip().lower()
             if transfer_encoding and transfer_encoding != "identity":
