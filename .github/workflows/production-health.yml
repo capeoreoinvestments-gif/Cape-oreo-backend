@@ -1,0 +1,78 @@
+name: Cape Oreo production health checks
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/production-health.yml
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cape-oreo-production-health
+  cancel-in-progress: false
+
+jobs:
+  production-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check frontend availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..18}; do
+            code="$(curl --location --silent --show-error --output /tmp/frontend.html --write-out '%{http_code}' --max-time 20 https://1investor.capeoreoinvestments.workers.dev/ || true)"
+            if [ "$code" = "200" ] && grep -qi '<html' /tmp/frontend.html; then
+              echo "Frontend returned HTTP 200 and HTML."
+              exit 0
+            fi
+            echo "Frontend check attempt $attempt returned HTTP ${code:-no-response}; retrying."
+            sleep 10
+          done
+          echo "Frontend did not become healthy." >&2
+          exit 1
+
+      - name: Check backend health and PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in {1..18}; do
+            code="$(curl --silent --show-error --output /tmp/health.json --write-out '%{http_code}' --max-time 20 https://cape-oreo-backend-3.onrender.com/api/health || true)"
+            if [ "$code" = "200" ]; then
+              break
+            fi
+            echo "Backend health attempt $attempt returned HTTP ${code:-no-response}; retrying."
+            sleep 10
+          done
+          test "${code:-000}" = "200"
+          python - <<'PY'
+          import json
+          with open("/tmp/health.json", encoding="utf-8") as f:
+              data = json.load(f)
+          assert data.get("ok") is True, "health response is not ok"
+          assert data.get("status") == "ok", "backend status is not ok"
+          assert data.get("database") == "postgresql", "PostgreSQL health was not confirmed"
+          print("Backend health and PostgreSQL check passed.")
+          PY
+
+      - name: Confirm restricted capabilities remain disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          code="$(curl --silent --show-error --output /tmp/capabilities.json --write-out '%{http_code}' --max-time 20 https://cape-oreo-backend-3.onrender.com/api/capabilities)"
+          test "$code" = "200"
+          python - <<'PY'
+          import json
+          with open("/tmp/capabilities.json", encoding="utf-8") as f:
+              data = json.load(f)
+          assert data.get("ok") is True, "capabilities response is not ok"
+          for key in ("deposits_enabled", "withdrawals_enabled", "trading_enabled", "identity_verification_enabled", "referral_rewards_enabled"):
+              assert data.get(key) is False, f"{key} unexpectedly enabled"
+          print("Restricted capabilities remain disabled.")
+          PY
