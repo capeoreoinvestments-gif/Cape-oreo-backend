@@ -598,6 +598,115 @@ def compute_balances(email, db=None):
         except Exception: pass
     return {"deposits_total": deposits, "pnl_total": pnl, "invested_total": invested, "total_balance": total, "available": available, "total": total, "deposits": deposits, "pnl": pnl, "invested": invested, "pending_withdrawals": pending_wd, "reserved": pending_wd}
 
+def list_account_transactions(email, limit=100):
+    """Return a user's posted ledger movements plus non-posted deposit/withdrawal requests.
+
+    Ledger entries are authoritative for completed financial movements. Pending or
+    rejected requests are included from their request tables; completed requests are
+    not duplicated when their public transaction hash is already in the ledger.
+    """
+    email = str(email or "").lower().strip()
+    try:
+        limit = max(1, min(int(limit or 100), 200))
+    except (TypeError, ValueError):
+        limit = 100
+    db = get_db()
+    try:
+        ledger_rows = db.execute(
+            "SELECT id,type,amount,note,tx_hash,created_at FROM ledger_entries WHERE email=? ORDER BY created_at DESC LIMIT ?",
+            (email, limit),
+        ).fetchall()
+        deposit_rows = db.execute(
+            "SELECT id,amount,currency,network,tx_hash,status,created_at FROM deposits WHERE email=? ORDER BY created_at DESC LIMIT ?",
+            (email, limit),
+        ).fetchall()
+        withdrawal_rows = db.execute(
+            "SELECT id,amount,currency,network,status,payout_hash,created_at FROM withdrawals WHERE email=? ORDER BY created_at DESC LIMIT ?",
+            (email, limit),
+        ).fetchall()
+    finally:
+        db.close()
+
+    labels = {
+        "deposit": "Deposit", "admin_credit": "Deposit", "withdrawal": "Withdrawal",
+        "profit": "Profit", "loss": "Loss", "referral_earn": "Referral",
+        "fee": "Fee", "admin_pnl": "Adjustment", "invest": "Investment",
+        "divest": "Redemption",
+    }
+    transactions = []
+    ledger_hashes = set()
+    for row in ledger_rows:
+        item = dict(row)
+        tx_hash = str(item.get("tx_hash") or "").strip()
+        if tx_hash:
+            ledger_hashes.add(tx_hash.lower())
+        amount = float(item.get("amount") or 0)
+        raw_type = str(item.get("type") or "activity").lower()
+        label = labels.get(raw_type, raw_type.replace("_", " ").title())
+        sign = "+" if amount > 0 else ("-" if amount < 0 else "")
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": label,
+            "detail": str(item.get("note") or tx_hash or f"{label} posted to account ledger"),
+            "date": str(item.get("created_at") or ""),
+            "amount": f"{sign}${abs(amount):,.2f}",
+            "amountNum": amount,
+            "currency": "USD",
+            "status": "Completed",
+            "reference": str(item.get("id") or ""),
+            "txHash": tx_hash,
+            "source": "ledger",
+        })
+
+    for row in deposit_rows:
+        item = dict(row)
+        tx_hash = str(item.get("tx_hash") or "").strip()
+        status = str(item.get("status") or "Pending")
+        if tx_hash and tx_hash.lower() in ledger_hashes:
+            continue
+        amount = float(item.get("amount") or 0)
+        currency = str(item.get("currency") or "USD").upper()
+        sign = "+" if amount >= 0 else "-"
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": "Deposit",
+            "detail": f"Deposit • {currency}" + (f" ({item.get('network')})" if item.get("network") else "") + (f" • TX {tx_hash}" if tx_hash else ""),
+            "date": str(item.get("created_at") or ""),
+            "amount": f"{sign}{abs(amount):,.8f} {currency}",
+            "amountNum": amount,
+            "currency": currency,
+            "status": status,
+            "reference": str(item.get("id") or ""),
+            "txHash": tx_hash,
+            "source": "deposit_request",
+        })
+
+    for row in withdrawal_rows:
+        item = dict(row)
+        payout_hash = str(item.get("payout_hash") or "").strip()
+        status = str(item.get("status") or "Pending")
+        if payout_hash and payout_hash.lower() in ledger_hashes:
+            continue
+        amount = abs(float(item.get("amount") or 0))
+        currency = str(item.get("currency") or "USD").upper()
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": "Withdrawal",
+            "detail": f"Withdrawal • {currency}" + (f" ({item.get('network')})" if item.get("network") else "") + (f" • TX {payout_hash}" if payout_hash else ""),
+            "date": str(item.get("created_at") or ""),
+            "amount": f"-{amount:,.8f} {currency}",
+            "amountNum": -amount,
+            "currency": currency,
+            "status": status,
+            "reference": str(item.get("id") or ""),
+            "txHash": payout_hash,
+            "source": "withdrawal_request",
+        })
+
+    transactions.sort(key=lambda item: str(item.get("date") or ""), reverse=True)
+    return transactions[:limit]
+
+
 def add_ledger(email, typ, amount, note="", tx_hash="", created_by="system", db=None):
     own_db = db is None
     db = db or get_db()
@@ -1388,6 +1497,17 @@ class H(BaseHTTPRequestHandler):
                 return self._reset(body)
             if path == "/api/reset-password" and method == "POST":
                 return self._reset(body)
+            if path == "/api/transactions" and method == "GET":
+                email = self._auth_email()
+                if not email: return self._json(401, {"error": "Login required"})
+                raw_limit = query.get("limit", ["100"])[0]
+                try: limit = max(1, min(int(raw_limit), 200))
+                except (TypeError, ValueError): limit = 100
+                try:
+                    transactions = list_account_transactions(email, limit)
+                except Exception:
+                    return self._json(500, {"ok": False, "error": "Transaction history is temporarily unavailable"})
+                return self._json(200, {"ok": True, "transactions": transactions, "count": len(transactions)})
             if path == "/api/me" and method == "GET":
                 email = self._auth_email()
                 if not email: return self._json(401, {"error": "Login required"})
