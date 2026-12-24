@@ -1273,6 +1273,34 @@ class H(BaseHTTPRequestHandler):
                     _event_network = _event_data.get("network") if isinstance(_event_data.get("network"), dict) else {}
                     _event_symbol = str(_event_asset.get("symbol") or "").upper()
                     _event_network_code = str(_event_network.get("internal_code") or "").upper()
+                    # Some provider webhook versions emit only provider IDs, without
+                    # nested asset/network labels. Resolve the exact verified address
+                    # binding before choosing which precision-specific ledger to use.
+                    if not _event_symbol or not _event_network_code:
+                        _event_data = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                        _event_wallet = _event_data.get("wallet") if isinstance(_event_data.get("wallet"), dict) else {}
+                        _wallet_id = str(_event_data.get("wallet_id") or _event_wallet.get("id") or "")
+                        _asset_id = str(_event_data.get("asset_id") or _event_asset.get("id") or "")
+                        _network_id = str(_event_data.get("network_id") or _event_asset.get("network_id") or _event_network.get("id") or "")
+                        _catalog_db = get_db()
+                        try:
+                            _catalog_row = _catalog_db.execute(
+                                """SELECT network_code,asset_symbol FROM fystack_deposit_addresses
+                                   WHERE workspace_id=? AND provider_asset_id=?
+                                     AND provider_network_id=? AND status='active'
+                                     AND wallet_binding_id IN (
+                                       SELECT id FROM fystack_wallet_bindings
+                                       WHERE workspace_id=? AND provider_wallet_id=?
+                                         AND ownership_status='verified'
+                                     )
+                                   LIMIT 1""",
+                                (workspace_id,_asset_id,_network_id,workspace_id,_wallet_id),
+                            ).fetchone()
+                        finally:
+                            _catalog_db.close()
+                        if _catalog_row:
+                            _event_network_code = str(_catalog_row["network_code"] or "").upper()
+                            _event_symbol = str(_catalog_row["asset_symbol"] or "").upper()
                     if _event_symbol == "BTC" or _event_network_code == "BTC_MAINNET":
                         settlement = settle_confirmed_btc_deposit(settlement_db, workspace_id, body)
                     else:
