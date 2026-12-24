@@ -45,5 +45,7 @@ services:
         value: "false"
       - key: ENABLE_DEPOSITS
         value: "false"
+      - key: ENABLE_FYSTACK_BTC_DEPOSITS
+        value: "false"
       - key: ENABLE_WITHDRAWALS
         value: "false"

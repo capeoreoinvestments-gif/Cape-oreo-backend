@@ -69,7 +69,7 @@ class FystackClient:
         # excludes the query string. The transmitted URL still retains queries.
         endpoint_path = urllib.parse.urlsplit(path)
         base_path = urllib.parse.urlsplit(BASE_URL).path.rstrip("/")
-        canonical_path = base_path + endpoint_path.path
+        canonical_path = base_path + urllib.parse.unquote(endpoint_path.path)
         signature = compute_signature(self.api_secret, method, canonical_path, timestamp, body)
         headers = {
             "Accept": "application/json",
@@ -88,13 +88,14 @@ class FystackClient:
                 if len(raw) > 1_000_000:
                     raise FystackAPIError(response.status, "Fystack response exceeded size limit.")
                 parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                # Fystack's workspace-wallet listing is documented as a top-level
-                # JSON array; object responses are used by create/address endpoints.
-                if isinstance(parsed, dict):
-                    if parsed.get("success") is False:
+                # Standard Fystack API responses use {success, message, code, data}.
+                # SDK methods return response.data. Normalize the envelope here;
+                # individual endpoints validate the shape of their data below.
+                if isinstance(parsed, dict) and "success" in parsed:
+                    if parsed.get("success") is not True or "data" not in parsed:
                         raise FystackAPIError(response.status, "Fystack rejected the request.")
-                    return parsed
-                if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+                    return parsed["data"]
+                if isinstance(parsed, (dict, list)):
                     return parsed
                 raise FystackAPIError(response.status, "Fystack returned an unexpected response format.")
         except urllib.error.HTTPError as exc:
@@ -104,8 +105,8 @@ class FystackClient:
 
     def create_user_wallet(self, name: str):
         name = str(name or "").strip()
-        if not name or len(name) > 120:
-            raise ValueError("Wallet name must contain 1–120 characters.")
+        if not name or len(name) > 100:
+            raise ValueError("Wallet name must contain 1–100 characters.")
         # Fystack calls Hyper wallets "standard" in the REST API.
         return self.request("POST", "/wallets", {
             "name": name,
@@ -121,7 +122,10 @@ class FystackClient:
             f"/workspaces/{urllib.parse.quote(self.workspace_id, safe='')}/wallets"
             f"?{query}"
         )
-        return self.request("GET", path)
+        result = self.request("GET", path)
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected wallet inventory format.")
+        return result
 
 
     def list_workspace_transactions(
@@ -164,17 +168,44 @@ class FystackClient:
                 params.append((label, str(value)))
         query = urllib.parse.urlencode(params)
         workspace = urllib.parse.quote(self.workspace_id, safe="")
-        return self.request(
+        result = self.request(
             "GET", f"/workspaces/{workspace}/transactions?{query}"
         )
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected transaction list format.")
+        return result
+
+    def list_networks(self, search: str = "Bitcoin"):
+        """Read Fystack network catalog so mainnet is selected by provider ID."""
+        query = urllib.parse.urlencode({"search": str(search or "Bitcoin")[:80]})
+        result = self.request("GET", f"/networks?{query}")
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected network catalog format.")
+        return result
+
+    def list_assets(self, search: str = "BTC", network_id: str | None = None):
+        """Read Fystack asset catalog with an optional exact network filter."""
+        params = [("search", str(search or "BTC")[:80])]
+        if network_id:
+            if not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(network_id)):
+                raise ValueError("Invalid Fystack network identifier.")
+            params.append(("network_id", str(network_id)))
+        query = urllib.parse.urlencode(params)
+        result = self.request("GET", f"/assets?{query}")
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected asset catalog format.")
+        return result
 
     def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
         wallet_id = str(wallet_id or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", wallet_id):
-            raise ValueError("Invalid Fystack wallet identifier.")
+        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", wallet_id):
+            raise ValueError("Invalid Fystack wallet UUID.")
         query = {"address_type": "btc"}
         if asset_id:
-            query["asset_id"] = str(asset_id).strip()
+            asset_id = str(asset_id).strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", asset_id):
+                raise ValueError("Invalid Fystack asset UUID.")
+            query["asset_id"] = asset_id
         suffix = urllib.parse.urlencode(query)
         return self.request("GET", f"/wallets/{wallet_id}/deposit-address?{suffix}")
 

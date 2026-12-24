@@ -48,9 +48,9 @@ class FystackClientTests(unittest.TestCase):
     def test_btc_deposit_address_uses_btc_address_type(self):
         client = FystackClient("key", "secret", "workspace")
         with patch.object(client, "request", return_value={"success": True}) as request:
-            client.get_btc_deposit_address("wallet-123", "btc-asset-id")
+            client.get_btc_deposit_address("12345678-1234-1234-1234-123456789012", "22345678-1234-1234-1234-123456789012")
         request.assert_called_once_with(
-            "GET", "/wallets/wallet-123/deposit-address?address_type=btc&asset_id=btc-asset-id"
+            "GET", "/wallets/12345678-1234-1234-1234-123456789012/deposit-address?address_type=btc&asset_id=22345678-1234-1234-1234-123456789012"
         )
 
 
@@ -63,7 +63,7 @@ class FystackClientTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def read(self, limit):
-                return b'[{"id":"wallet-1","wallet_type":"standard","wallet_purpose":"user"}]'
+                return b'{"success":true,"message":"success","code":0,"data":[{"id":"wallet-1","wallet_type":"standard","wallet_purpose":"user"}]}'
 
         with patch("fystack_client.urllib.request.urlopen", return_value=Response()):
             result = client.list_workspace_wallets(limit=25, offset=0)
@@ -81,7 +81,7 @@ class FystackClientTests(unittest.TestCase):
             status = 200
             def __enter__(self): return self
             def __exit__(self, *args): return False
-            def read(self, limit): return b'[{"id":"wallet-1"}, "invalid"]'
+            def read(self, limit): return b'{"success":true,"data":[{"id":"wallet-1"},"invalid"]}'
 
         with patch("fystack_client.urllib.request.urlopen", return_value=Response()):
             with self.assertRaises(Exception):
@@ -126,7 +126,7 @@ class FystackClientTests(unittest.TestCase):
 
     def test_workspace_transactions_use_bounded_query_and_repeated_status_filters(self):
         client = FystackClient("key", "secret", "workspace-id")
-        with patch.object(client, "request", return_value={"success": True, "data": []}) as request:
+        with patch.object(client, "request", return_value=[]) as request:
             result = client.list_workspace_transactions(
                 direction="in",
                 statuses=["pending", "confirmed"],
@@ -135,7 +135,7 @@ class FystackClientTests(unittest.TestCase):
                 date_from="2026-12-01",
                 date_to="2026-12-24",
             )
-        self.assertEqual(result, {"success": True, "data": []})
+        self.assertEqual(result, [])
         args = request.call_args.args
         self.assertEqual(args[0], "GET")
         path = args[1]
@@ -157,9 +157,40 @@ class FystackClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             client.list_workspace_transactions(date_from="December 24")
 
+
+    def test_request_unwraps_fystack_success_data_envelope(self):
+        client = FystackClient("key", "secret", "workspace-id")
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit):
+                return b'{"success":true,"message":"success","code":0,"data":{"public_key":"' + b'a' * 64 + b'"}}'
+
+        with patch("fystack_client.urllib.request.urlopen", return_value=Response()):
+            result = client.get_webhook_verification_key()
+        self.assertEqual(result, {"public_key": "a" * 64})
+
+
+    def test_bitcoin_network_and_asset_catalog_methods_use_provider_filters(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with patch.object(client, "request", side_effect=[
+            [{"id":"net-uuid","internal_code":"BTC_MAINNET","is_testnet":False}],
+            [{"id":"asset-uuid","symbol":"BTC","network_id":"net-uuid","is_native":True}],
+        ]) as request:
+            networks = client.list_networks("Bitcoin")
+            assets = client.list_assets("BTC", "12345678-1234-1234-1234-123456789012")
+        self.assertEqual(networks[0]["internal_code"], "BTC_MAINNET")
+        self.assertEqual(assets[0]["symbol"], "BTC")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].args[0], "GET")
+        self.assertIn("/networks?search=Bitcoin", request.call_args_list[0].args[1])
+        self.assertIn("network_id=12345678-1234-1234-1234-123456789012", request.call_args_list[1].args[1])
+
     def test_workspace_wallet_inventory_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")
-        with patch.object(client, "request", return_value={"success": True}) as request:
+        with patch.object(client, "request", return_value=[]) as request:
             client.list_workspace_wallets(limit=50, offset=100)
         request.assert_called_once_with(
             "GET", "/workspaces/workspace-id/wallets?limit=50&offset=100"

@@ -134,7 +134,7 @@ def verify_fystack_webhook(
         return False
 
 
-def _event_identity(payload: dict[str, Any], event_header: str):
+def _event_identity(payload: dict[str, Any], event_header: str, workspace_id: str):
     if not isinstance(payload, dict):
         raise FystackWebhookPayloadError("Webhook body must be a JSON object.")
     event = payload.get("event")
@@ -148,6 +148,15 @@ def _event_identity(payload: dict[str, Any], event_header: str):
     event_data = payload.get("payload")
     if not isinstance(event_data, dict):
         raise FystackWebhookPayloadError("Webhook event payload is missing or invalid.")
+    expected_workspace = str(workspace_id or "").strip()
+    for candidate in (
+        payload.get("workspace_id"),
+        event_data.get("workspace_id"),
+        (event_data.get("wallet") or {}).get("workspace_id")
+            if isinstance(event_data.get("wallet"), dict) else None,
+    ):
+        if candidate is not None and str(candidate).strip() != expected_workspace:
+            raise FystackWebhookPayloadError("Webhook workspace does not match configured workspace.")
 
     if event.startswith("deposit."):
         provider_key = event_data.get("idempotency_key")
@@ -160,15 +169,62 @@ def _event_identity(payload: dict[str, Any], event_header: str):
     return event, resource_id.strip(), idempotency_key
 
 
+def sanitize_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep only reconciliation fields; never persist sender/recipient addresses."""
+    source = payload.get("payload") if isinstance(payload, dict) else None
+    if not isinstance(source, dict):
+        raise FystackWebhookPayloadError("Webhook event payload is missing or invalid.")
+
+    safe_fields = (
+        "id", "idempotency_key", "wallet_id", "user_id", "workspace_id",
+        "asset_id", "network_id", "amount", "direction", "status", "tx_hash",
+        "block_number", "created_at", "updated_at", "type", "method",
+        "tx_fee", "price_native_token", "price_token",
+    )
+    safe_data = {}
+    for key in safe_fields:
+        value = source.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            safe_data[key] = value
+
+    for key in ("wallet", "asset", "network"):
+        nested = source.get(key)
+        if not isinstance(nested, dict):
+            continue
+        nested_allow = {
+            "wallet": ("id", "user_id", "workspace_id", "wallet_type", "wallet_purpose"),
+            "asset": ("id", "symbol", "decimals", "network_id", "is_native"),
+            "network": ("id", "name", "internal_code", "chain_id", "native_currency"),
+        }[key]
+        clean = {}
+        for nested_key in nested_allow:
+            value = nested.get(nested_key)
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                clean[nested_key] = value
+        safe_data[key] = clean
+
+    output = {}
+    for key in ("webhook_id", "resource_id", "event"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            output[key] = value
+    output["payload"] = safe_data
+    return output
+
+
 def store_verified_webhook(db, workspace_id: str, payload: dict[str, Any], event_header: str):
     """Persist an already signature-verified event; never applies financial effects."""
     workspace = str(workspace_id or "").strip()
     if not workspace or len(workspace) > 256:
         raise FystackWebhookPayloadError("Fystack workspace is not configured.")
-    event, resource_id, idempotency_key = _event_identity(payload, event_header)
+    event, resource_id, idempotency_key = _event_identity(payload, event_header, workspace)
     canonical = canonicalize_webhook_payload(payload)
     payload_hash = hashlib.sha256(canonical).hexdigest()
-    payload_json = canonical.decode("utf-8")
+    # Hash the full signed event for duplicate/conflict detection, but persist
+    # only minimal reconciliation fields; sender and recipient addresses are
+    # intentionally excluded from long-term webhook storage.
+    sanitized = sanitize_webhook_payload(payload)
+    payload_json = canonicalize_webhook_payload(sanitized).decode("utf-8")
     now = datetime.now(timezone.utc).isoformat()
 
     try:

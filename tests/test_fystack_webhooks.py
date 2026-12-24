@@ -173,6 +173,20 @@ class FystackWebhookTests(unittest.TestCase):
         with self.assertRaises(FystackWebhookPayloadError):
             store_verified_webhook(FakeInboxDB(), "workspace", self.payload, "deposit.pending")
 
+
+    def test_webhook_payload_workspace_must_match_configured_workspace(self):
+        payload = {
+            **self.payload,
+            "payload": {
+                **self.payload["payload"],
+                "workspace_id": "different-workspace",
+            },
+        }
+        with self.assertRaises(FystackWebhookPayloadError):
+            store_verified_webhook(
+                FakeInboxDB(), "workspace-expected", payload, "deposit.confirmed"
+            )
+
     def test_verified_event_is_persisted_once_and_duplicate_is_idempotent(self):
         db = FakeInboxDB()
         first = store_verified_webhook(db, "workspace", self.payload, "deposit.confirmed")
@@ -181,6 +195,46 @@ class FystackWebhookTests(unittest.TestCase):
         self.assertTrue(second["duplicate"])
         self.assertEqual(len(db.rows), 1)
         self.assertEqual(db.commits, 2)
+
+
+    def test_inbox_persists_reconciliation_fields_without_chain_addresses(self):
+        payload = {
+            "webhook_id": "hook-1",
+            "resource_id": "resource-1",
+            "workspace_id": "workspace-1",
+            "event": "deposit.confirmed",
+            "payload": {
+                "id": "tx-1",
+                "idempotency_key": "deposit-idem-1",
+                "workspace_id": "workspace-1",
+                "wallet_id": "wallet-1",
+                "user_id": "provider-user-1",
+                "amount": "0.25",
+                "direction": "in",
+                "status": "confirmed",
+                "tx_hash": "btc-hash",
+                "from_address": "sender-address-secret",
+                "to_address": "customer-deposit-address-secret",
+                "wallet": {
+                    "id": "wallet-1",
+                    "user_id": "provider-user-1",
+                    "workspace_id": "workspace-1",
+                    "wallet_purpose": "user",
+                    "wallet_type": "standard",
+                    "name": "Private wallet label",
+                },
+                "asset": {"id": "asset-1", "symbol": "BTC", "decimals": 8},
+            },
+        }
+        db = FakeInboxDB()
+        store_verified_webhook(db, "workspace-1", payload, "deposit.confirmed")
+        stored = next(iter(db.rows.values()))["payload_json"]
+        self.assertNotIn("sender-address-secret", stored)
+        self.assertNotIn("customer-deposit-address-secret", stored)
+        self.assertNotIn("Private wallet label", stored)
+        decoded = __import__("json").loads(stored)
+        self.assertEqual(decoded["payload"]["user_id"], "provider-user-1")
+        self.assertEqual(decoded["payload"]["wallet"]["wallet_purpose"], "user")
 
     def test_same_idempotency_key_with_different_payload_is_conflict(self):
         db = FakeInboxDB()

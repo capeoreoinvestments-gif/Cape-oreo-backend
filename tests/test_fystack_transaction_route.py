@@ -35,6 +35,49 @@ class FystackTransactionRouteTests(unittest.TestCase):
                     with patch.dict(os.environ, {"FYSTACK_WORKSPACE_ID": "workspace-prod"}, clear=False):
                         return backend.H._route(request, "GET")
 
+
+    def test_bitcoin_config_selects_only_exact_mainnet_and_native_whitelisted_btc_asset(self):
+        class Catalog:
+            def list_networks(self, search):
+                return [
+                    {"id":"mainnet-id","name":"Bitcoin Mainnet","internal_code":"BTC_MAINNET",
+                     "is_testnet":False,"disabled":False,"is_rpc_active":True,
+                     "rpc_health_status":"healthy","confirmation_blocks":6},
+                    {"id":"testnet-id","name":"Bitcoin Testnet","internal_code":"BTC_TESTNET",
+                     "is_testnet":True,"disabled":False},
+                ]
+            def list_assets(self, search, network_id):
+                return [
+                    {"id":"btc-asset","name":"Bitcoin","symbol":"BTC","network_id":"mainnet-id",
+                     "decimals":8,"is_native":True,"is_whitelisted":True,"address_type":"btc"},
+                    {"id":"wrapped-btc","name":"Wrapped Bitcoin","symbol":"BTC","network_id":"mainnet-id",
+                     "decimals":8,"is_native":False,"is_whitelisted":True,"address_type":"evm"},
+                ]
+        request = Request("/api/owner/fystack/bitcoin-config")
+        result = self.call_route(request, provider=Catalog())
+        self.assertEqual(result[0], 200)
+        self.assertTrue(result[1]["network_selected"])
+        self.assertTrue(result[1]["asset_selected"])
+        self.assertTrue(result[1]["ready_for_address_issuance"])
+        self.assertEqual(result[1]["network_matches"][0]["id"], "mainnet-id")
+        self.assertEqual(result[1]["asset_matches"][0]["id"], "btc-asset")
+
+    def test_bitcoin_config_does_not_select_ambiguous_or_unavailable_assets(self):
+        class Catalog:
+            def list_networks(self, search):
+                return [{
+                    "id":"mainnet-id","name":"Bitcoin Mainnet","internal_code":"BTC_MAINNET",
+                    "is_testnet":False,"disabled":True,"is_rpc_active":False,"rpc_health_status":"degraded",
+                }]
+            def list_assets(self, search, network_id):
+                return []
+        result = self.call_route(Request("/api/owner/fystack/bitcoin-config"), provider=Catalog())
+        self.assertEqual(result[0], 200)
+        self.assertFalse(result[1]["network_selected"])
+        self.assertFalse(result[1]["asset_selected"])
+        self.assertFalse(result[1]["ready_for_address_issuance"])
+        self.assertEqual(result[1]["asset_matches"], [])
+
     def test_transaction_view_requires_owner_session_before_provider_access(self):
         request = Request()
         with patch.object(backend.H, "_request_guard", return_value=None):
@@ -44,9 +87,7 @@ class FystackTransactionRouteTests(unittest.TestCase):
         self.assertEqual(result[0], 401)
 
     def test_transaction_view_returns_sanitized_provider_evidence(self):
-        provider = FakeFystack({
-            "success": True,
-            "data": [{
+        provider = FakeFystack([{
                 "id": "provider-transaction-1",
                 "wallet_id": "wallet-1",
                 "asset_id": "btc-asset-id",
@@ -65,8 +106,7 @@ class FystackTransactionRouteTests(unittest.TestCase):
                 "wallet": {"id": "wallet-1", "name": "private wallet label"},
                 "network": {"id": "btc-network-id", "name": "Bitcoin", "chain_id": 0},
                 "secret_value": "never-return",
-            }],
-        })
+            }])
         result = self.call_route(
             Request("/api/owner/fystack/transactions?direction=in&status=confirmed&limit=50&offset=10&date_from=2026-12-01"),
             provider,
