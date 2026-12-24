@@ -26,9 +26,10 @@ class FystackConfigurationError(RuntimeError):
 
 
 class FystackAPIError(RuntimeError):
-    def __init__(self, status: int, message: str = "Fystack request failed"):
+    def __init__(self, status: int, message: str = "Fystack request failed", provider_code: int | None = None):
         super().__init__(message)
-        self.status = status
+        self.status = int(status)
+        self.provider_code = int(provider_code) if isinstance(provider_code, int) and not isinstance(provider_code, bool) else None
 
 
 def compute_signature(api_secret: str, method: str, path: str,
@@ -101,7 +102,10 @@ class FystackClient:
                 # individual endpoints validate the shape of their data below.
                 if isinstance(parsed, dict) and "success" in parsed:
                     if parsed.get("success") is not True or "data" not in parsed:
-                        raise FystackAPIError(response.status, "Fystack rejected the request.")
+                        _provider_code = parsed.get("code")
+                        if not isinstance(_provider_code, int) or isinstance(_provider_code, bool):
+                            _provider_code = None
+                        raise FystackAPIError(response.status, "Fystack rejected the request.", provider_code=_provider_code)
                     return parsed["data"]
                 if isinstance(parsed, (dict, list)):
                     return parsed
