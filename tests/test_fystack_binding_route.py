@@ -59,6 +59,7 @@ class FakeFystack:
         self.address = address
         self.network_calls = 0
         self.asset_calls = 0
+        self.address_calls = 0
 
     def list_workspace_wallets(self, limit=100, offset=0):
         return [self.wallet] if offset == 0 else []
@@ -89,6 +90,8 @@ class FakeFystack:
         }]
 
     def get_btc_deposit_address(self, wallet_id, asset_id):
+        self.address_calls += 1
+        self.address_request = (wallet_id, asset_id)
         return {"address": self.address, "asset_id": asset_id}
 
 
@@ -230,34 +233,65 @@ class FystackWalletBindingRouteTests(unittest.TestCase):
                         result = backend.H._route(request, "GET")
         self.assertEqual(result[0], 503)
 
-    def test_customer_address_is_returned_only_for_active_verified_binding_when_both_flags_are_on(self):
-        class AddressDB:
+    def test_customer_address_is_refetched_from_fystack_and_persisted_when_both_flags_are_on(self):
+        class AddressLookupDB:
             closed = False
             def execute(self, sql, params=()):
                 return self
             def fetchone(self):
                 return {
-                    "address": BTC_ADDRESS,
+                    "address_id": "btc-address-1",
+                    "wallet_binding_id": "binding-1",
+                    "user_id": "internal-user-1",
+                    "address": "bc1qoldcachedaddress0000000000000000000000000",
                     "network_code": "BTC_MAINNET",
                     "provider_asset_id": ASSET_ID,
                     "provider_network_id": NETWORK_ID,
                     "provider_wallet_id": WALLET_ID,
+                    "workspace_id": "workspace-1",
                 }
             def close(self):
                 self.closed = True
-        db = AddressDB()
+
+        class AddressUpdateDB:
+            closed = False
+            commits = 0
+            rollbacks = 0
+            rowcount = 1
+            def __init__(self):
+                self.calls = []
+            def execute(self, sql, params=()):
+                self.calls.append((sql, params))
+                return self
+            def commit(self):
+                self.commits += 1
+            def rollback(self):
+                self.rollbacks += 1
+            def close(self):
+                self.closed = True
+
+        lookup_db = AddressLookupDB()
+        update_db = AddressUpdateDB()
+        provider = FakeFystack()
         request = Request("/api/bitcoin/deposit-address")
         request._auth_email = lambda: "customer@example.com"
         with patch.object(backend.H, "_request_guard", return_value=None):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
                 with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
                     with patch.object(backend, "_email_is_verified", return_value=True):
-                        with patch.object(backend, "get_db", return_value=db):
-                            result = backend.H._route(request, "GET")
+                        with patch.object(backend, "FystackClient", return_value=provider):
+                            with patch.object(backend, "get_db", side_effect=[lookup_db, update_db]):
+                                result = backend.H._route(request, "GET")
         self.assertEqual(result[0], 200)
         self.assertEqual(result[1]["address"], BTC_ADDRESS)
         self.assertEqual(result[1]["network"], "BTC_MAINNET")
-        self.assertTrue(db.closed)
+        self.assertEqual(result[1]["source"], "fystack_production")
+        self.assertEqual(provider.address_calls, 1)
+        self.assertEqual(provider.address_request, (WALLET_ID, ASSET_ID))
+        self.assertTrue(lookup_db.closed)
+        self.assertTrue(update_db.closed)
+        self.assertEqual(update_db.commits, 1)
+        self.assertEqual(update_db.calls[-1][1], (BTC_ADDRESS, "btc-address-1", "binding-1", "internal-user-1"))
 
     def test_owner_route_creates_audited_customer_binding_for_clean_provider_wallet(self):
         response, dbs, provider = self.invoke(self.payload())
