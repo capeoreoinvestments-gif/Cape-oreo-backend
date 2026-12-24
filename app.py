@@ -2004,60 +2004,112 @@ class H(BaseHTTPRequestHandler):
                     "SOL_MAINNET": "sol",
                     "TRON_MAINNET": "tron",
                 }
-                _client = FystackClient()
+                from concurrent.futures import ThreadPoolExecutor
+
+                try:
+                    # Each provider call is bounded. Network and asset discovery is
+                    # parallelized below so one slow chain cannot serialize the page.
+                    _client = FystackClient(timeout=8.0)
+                except Exception:
+                    return self._json(503, {"error": "The wallet service is temporarily unavailable. Please refresh again shortly."})
+
                 _fresh_rows = []
                 _warnings = []
                 _network_by_id = {}
-                try:
-                    for _search_term, _expected_code in _network_searches.items():
-                        try:
-                            for _catalog_network in _client.list_networks(_search_term):
-                                if isinstance(_catalog_network, dict):
-                                    _catalog_code = str(_catalog_network.get("internal_code") or "").upper()
-                                    _catalog_id = str(_catalog_network.get("id") or "")
-                                    if _catalog_code == _expected_code and _catalog_id:
-                                        _network_by_id[_catalog_id] = _catalog_network
-                        except FystackAPIError:
-                            _warnings.append(_expected_code + ": network catalog unavailable")
-                    _networks = list(_network_by_id.values())
-                except Exception:
-                    return self._json(502, {"error": "Fystack Production network catalog is temporarily unavailable."})
-                if not _networks:
-                    return self._json(502, {"error": "Fystack Production returned no supported mainnet networks."})
 
-                for _network in _networks:
-                    if not isinstance(_network, dict):
-                        continue
+                def _fetch_network_catalog(_entry):
+                    _search_term, _expected_code = _entry
+                    try:
+                        _rows = _client.list_networks(_search_term)
+                        return _expected_code, _rows, ""
+                    except Exception:
+                        return _expected_code, [], _expected_code + ": network catalog temporarily unavailable"
+
+                # Seven serial network requests used to hold the customer page open
+                # even when each individual Fystack request was healthy but slow.
+                with ThreadPoolExecutor(max_workers=len(_network_searches)) as _pool:
+                    _network_results = list(_pool.map(_fetch_network_catalog, _network_searches.items()))
+
+                for _expected_code, _rows, _warning in _network_results:
+                    if _warning:
+                        _warnings.append(_warning)
+                    for _catalog_network in _rows:
+                        if not isinstance(_catalog_network, dict):
+                            continue
+                        _catalog_code = str(_catalog_network.get("internal_code") or "").upper()
+                        _catalog_id = str(_catalog_network.get("id") or "")
+                        if _catalog_code == _expected_code and _catalog_id:
+                            _network_by_id[_catalog_id] = _catalog_network
+
+                _networks = list(_network_by_id.values())
+                if not _networks:
+                    return self._json(502, {
+                        "error": "The wallet service could not return supported mainnet networks. Please refresh again shortly.",
+                        "addresses": [],
+                        "warnings": _warnings[:10],
+                    })
+
+                def _fetch_network_assets(_network):
                     _network_code = str(_network.get("internal_code") or "").upper()
-                    _native_symbol = _native_symbols.get(_network_code)
-                    _expected_address_type = _address_types.get(_network_code)
-                    if not _native_symbol or not _expected_address_type:
-                        continue
                     if (
                         _network.get("is_testnet") is True
                         or _network.get("disabled") is True
                         or _network.get("is_rpc_active") is not True
                         or str(_network.get("rpc_health_status") or "").lower() != "healthy"
                     ):
-                        _warnings.append(_network_code + ": network is not healthy for deposits")
-                        continue
+                        return _network, [], _network_code + ": network is temporarily unavailable"
                     _network_id = str(_network.get("id") or "")
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _network_id):
-                        continue
+                        return _network, [], ""
                     try:
-                        # Pull the entire Fystack workspace whitelist for this exact network.
-                        # This includes all provider-approved tokens, not only a hard-coded
-                        # shortlist such as USDT.
-                        _network_assets = _client.list_assets(
+                        _assets = _client.list_assets(
                             search=None,
                             network_id=_network_id,
                             is_whitelisted=True,
                             limit=1000,
                             offset=0,
                         )
-                    except FystackAPIError:
-                        _warnings.append(_network_code + ": whitelisted asset catalog unavailable")
+                        return _network, _assets, ""
+                    except Exception:
+                        return _network, [], _network_code + ": supported asset list temporarily unavailable"
+
+                # Asset catalogs are fetched concurrently. Do not enumerate every
+                # arbitrary whitelisted token on every refresh: customer receiving
+                # supports each chain's native asset plus USDT and USDC where offered.
+                with ThreadPoolExecutor(max_workers=min(7, max(1, len(_networks)))) as _pool:
+                    _catalog_results = list(_pool.map(_fetch_network_assets, _networks))
+
+                _native_symbols = {
+                    "BTC_MAINNET": "BTC",
+                    "ETHEREUM_MAINNET": "ETH",
+                    "BASE_MAINNET": "ETH",
+                    "POLYGON_MAINNET": "POL",
+                    "BSC_MAINNET": "BNB",
+                    "SOL_MAINNET": "SOL",
+                    "TRON_MAINNET": "TRX",
+                }
+                _address_types = {
+                    "BTC_MAINNET": "btc",
+                    "ETHEREUM_MAINNET": "evm",
+                    "BASE_MAINNET": "evm",
+                    "POLYGON_MAINNET": "evm",
+                    "BSC_MAINNET": "evm",
+                    "SOL_MAINNET": "sol",
+                    "TRON_MAINNET": "tron",
+                }
+                _supported_tokens = {"USDT", "USDC"}
+                _candidate_assets = []
+
+                for _network, _network_assets, _catalog_warning in _catalog_results:
+                    if _catalog_warning:
+                        _warnings.append(_catalog_warning)
+                    _network_code = str(_network.get("internal_code") or "").upper()
+                    _native_symbol = _native_symbols.get(_network_code)
+                    _expected_address_type = _address_types.get(_network_code)
+                    if not _native_symbol or not _expected_address_type:
                         continue
+                    _network_id = str(_network.get("id") or "")
+                    _network_name = str(_network.get("name") or _network_code)
                     _asset_by_id = {
                         str(_asset.get("id")): _asset
                         for _asset in _network_assets
@@ -2074,15 +2126,11 @@ class H(BaseHTTPRequestHandler):
                         _is_native = _asset.get("is_native") is True
                         if _is_native and _symbol != _native_symbol:
                             continue
-                        # Only the chain's native asset is accepted on Bitcoin. On
-                        # account-based chains, any Fystack-whitelisted token is eligible.
-                        if not _is_native and _network_code == "BTC_MAINNET":
+                        if not _is_native and (_network_code == "BTC_MAINNET" or _symbol not in _supported_tokens):
                             continue
-                        _address_type = str(_asset.get("address_type") or _expected_address_type).strip().lower()
-                        if _address_type != _expected_address_type:
+                        _asset_address_type = str(_asset.get("address_type") or _expected_address_type).strip().lower()
+                        if _asset_address_type != _expected_address_type:
                             continue
-                        # Fystack assets expose a contract address for token assets.
-                        # Require it so an incomplete catalog row is never exposed.
                         if not _is_native and not str(_asset.get("address") or "").strip():
                             continue
                         _asset_id = str(_asset.get("id") or "")
@@ -2094,47 +2142,60 @@ class H(BaseHTTPRequestHandler):
                             continue
                         if _decimals < 0 or _decimals > 36:
                             continue
-                        _address_type = str(_asset.get("address_type") or _address_types[_network_code]).lower()
-                        if _address_type not in ("btc", "evm", "tron", "sol"):
-                            continue
-                        try:
-                            _client.add_asset_to_wallet(str(_binding["provider_wallet_id"]), _asset_id)
-                            _provider_address = _client.get_deposit_address(
-                                str(_binding["provider_wallet_id"]), _asset_id, _address_type
-                            )
-                        except FystackAPIError:
-                            _warnings.append(_symbol + " " + _network_code + ": provider address is unavailable")
-                            continue
-                        if isinstance(_provider_address, dict) and isinstance(_provider_address.get("data"), dict):
-                            _provider_address = _provider_address["data"]
-                        _address = str(
-                            (_provider_address or {}).get("address")
-                            or (_provider_address or {}).get("deposit_address")
-                            or ""
-                        ).strip()
-                        if _address_type == "btc":
-                            _valid_address = is_bitcoin_mainnet_address(_address)
-                        elif _address_type == "evm":
-                            _valid_address = bool(re.fullmatch(r"0x[a-fA-F0-9]{40}", _address))
-                        elif _address_type == "tron":
-                            _valid_address = bool(re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", _address))
-                        else:
-                            _valid_address = bool(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", _address))
-                        if not _valid_address:
-                            _warnings.append(_symbol + " " + _network_code + ": provider returned an invalid address format")
-                            continue
-                        _fresh_rows.append({
+                        _candidate_assets.append({
                             "network_code": _network_code,
-                            "network_name": str(_network.get("name") or _network_code),
+                            "network_name": _network_name,
                             "network_id": _network_id,
                             "asset_id": _asset_id,
                             "symbol": _symbol,
                             "asset_name": str(_asset.get("name") or _symbol),
                             "decimals": _decimals,
-                            "address_type": _address_type,
-                            "address": _address,
-                            "qr_code": str((_provider_address or {}).get("qr_code") or ""),
+                            "address_type": _expected_address_type,
                         })
+
+                def _resolve_wallet_asset(_item):
+                    try:
+                        _client.add_asset_to_wallet(str(_binding["provider_wallet_id"]), _item["asset_id"])
+                        _provider_address = _client.get_deposit_address(
+                            str(_binding["provider_wallet_id"]), _item["asset_id"], _item["address_type"]
+                        )
+                    except Exception:
+                        return None, _item["symbol"] + " " + _item["network_code"] + ": address temporarily unavailable"
+                    if isinstance(_provider_address, dict) and isinstance(_provider_address.get("data"), dict):
+                        _provider_address = _provider_address["data"]
+                    if not isinstance(_provider_address, dict):
+                        return None, _item["symbol"] + " " + _item["network_code"] + ": address response was invalid"
+                    _address = str(
+                        _provider_address.get("address")
+                        or _provider_address.get("deposit_address")
+                        or ""
+                    ).strip()
+                    if _item["address_type"] == "btc":
+                        _valid_address = is_bitcoin_mainnet_address(_address)
+                    elif _item["address_type"] == "evm":
+                        _valid_address = bool(re.fullmatch(r"0x[a-fA-F0-9]{40}", _address))
+                    elif _item["address_type"] == "tron":
+                        _valid_address = bool(re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", _address))
+                    else:
+                        _valid_address = bool(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", _address))
+                    if not _valid_address:
+                        return None, _item["symbol"] + " " + _item["network_code"] + ": provider address format was invalid"
+                    return {
+                        **_item,
+                        "address": _address,
+                        "qr_code": str(_provider_address.get("qr_code") or ""),
+                    }, ""
+
+                # Resolve address pairs in parallel with a small concurrency limit.
+                # This avoids a serial two-request loop over every catalogue token.
+                with ThreadPoolExecutor(max_workers=6) as _pool:
+                    for _resolved, _warning in _pool.map(_resolve_wallet_asset, _candidate_assets):
+                        if _warning:
+                            _warnings.append(_warning)
+                        if _resolved:
+                            _fresh_rows.append(_resolved)
+
+                _warnings = _warnings[:10]
 
                 if not _fresh_rows:
                     return self._json(503, {
