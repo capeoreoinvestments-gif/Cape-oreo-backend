@@ -161,12 +161,12 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
                 with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
                     with patch.object(backend, "_email_is_verified", return_value=True):
-                        with patch.object(backend, "FystackClient", return_value=provider):
+                        with patch.object(backend, "FystackClient", return_value=provider) as client_factory:
                             with patch.object(backend, "get_db", side_effect=[lookup_db, persist_db]):
                                 result = backend.H._route(request, "GET")
 
         self.assertEqual(result[0], 200)
-        self.assertEqual(provider.timeout, 8.0)
+        client_factory.assert_called_once_with(timeout=8.0)
         self.assertTrue(result[1]["deposits_enabled"])
         addresses = result[1]["addresses"]
         self.assertEqual({item["symbol"] for item in addresses}, {"BTC", "ETH", "USDC", "SOL", "TRX"})
