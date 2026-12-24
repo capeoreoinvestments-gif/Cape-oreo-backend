@@ -219,6 +219,22 @@ class FystackClient:
             raise FystackAPIError(502, "Fystack returned an unexpected asset catalog format.")
         return result
 
+    def add_asset_to_wallet(self, wallet_id: str, asset_id: str):
+        """Attach/restore an asset on a wallet before it receives deposits.
+
+        Fystack's PUT endpoint is idempotent: if the asset is already attached,
+        the existing wallet-asset record is returned.
+        """
+        uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        wallet_id = str(wallet_id or "").strip()
+        asset_id = str(asset_id or "").strip()
+        if not re.fullmatch(uuid_pattern, wallet_id) or not re.fullmatch(uuid_pattern, asset_id):
+            raise ValueError("Fystack wallet and asset IDs must be UUIDs.")
+        return self.request(
+            "PUT",
+            f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/asset/{urllib.parse.quote(asset_id, safe='')}",
+        )
+
     def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
         wallet_id = str(wallet_id or "").strip()
         if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", wallet_id):
