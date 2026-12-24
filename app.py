@@ -36,7 +36,7 @@ from argon2 import PasswordHasher
 from fystack_client import FystackAPIError, FystackClient, FystackConfigurationError
 from fystack_webhooks import (
     FystackWebhookIdempotencyConflict, FystackWebhookPayloadError,
-    btc_amount_to_satoshis, settle_confirmed_btc_deposit, store_verified_webhook, verify_fystack_webhook,
+    btc_amount_to_satoshis, settle_confirmed_btc_deposit,\n    settle_confirmed_multichain_deposit, store_verified_webhook, verify_fystack_webhook,
 )
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
@@ -514,7 +514,7 @@ def init_db():
         "202612240002_fystack_customer_wallet_provisioning.sql",
         "202612240003_active_customer_referral_codes.sql",
         "202612240004_fystack_address_persistence_compat.sql",
-        "202612240005_btc_withdrawal_treasury_wallet.sql",
+        "202612240005_btc_withdrawal_treasury_wallet.sql",\n        "202612240006_fystack_multichain_deposits.sql",
     ):
         _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
         if os.path.isfile(_fystack_migration):
@@ -1263,29 +1263,32 @@ class H(BaseHTTPRequestHandler):
             db.close()
             db = None
             settlement = None
-            settlement_active = (
-                ENABLE_FYSTACK_BTC_DEPOSITS
-                and ENABLE_FYSTACK_BTC_SETTLEMENT
-            )
+            settlement_active = bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT)
             if settlement_active and body.get("event") == "deposit.confirmed":
                 settlement_db = None
                 try:
                     settlement_db = get_db()
-                    settlement = settle_confirmed_btc_deposit(
-                        settlement_db, workspace_id, body
-                    )
+                    _event_data = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                    _event_asset = _event_data.get("asset") if isinstance(_event_data.get("asset"), dict) else {}
+                    _event_network = _event_data.get("network") if isinstance(_event_data.get("network"), dict) else {}
+                    _event_symbol = str(_event_asset.get("symbol") or "").upper()
+                    _event_network_code = str(_event_network.get("internal_code") or "").upper()
+                    if _event_symbol == "BTC" or _event_network_code == "BTC_MAINNET":
+                        settlement = settle_confirmed_btc_deposit(settlement_db, workspace_id, body)
+                    else:
+                        settlement = settle_confirmed_multichain_deposit(settlement_db, workspace_id, body)
                     settlement_db.close()
                     settlement_db = None
                 except FystackWebhookIdempotencyConflict:
                     if settlement_db:
                         try: settlement_db.rollback(); settlement_db.close()
                         except Exception: pass
-                    return self._json(409, {"error": "BTC ledger idempotency conflict"})
+                    return self._json(409, {"error": "Fystack asset ledger idempotency conflict"})
                 except Exception:
                     if settlement_db:
                         try: settlement_db.rollback(); settlement_db.close()
                         except Exception: pass
-                    return self._json(503, {"error": "BTC deposit could not be safely reconciled; provider retry is required"})
+                    return self._json(503, {"error": "Confirmed Fystack deposit could not be safely reconciled; provider retry is required"})
         except FystackWebhookPayloadError as exc:
             if db:
                 try: db.close()
@@ -1694,6 +1697,230 @@ class H(BaseHTTPRequestHandler):
                         try: _db.close()
                         except Exception: pass
                     return self._json(503, {"error": "Bitcoin ledger is not available; verify migration 202612240001"})
+            if path == "/api/crypto/deposit-addresses" and method == "GET":
+                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
+                    return self._json(503, {"error": "Fystack crypto deposits are not active. Do not send funds to a saved address."})
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"error": "Verify your email before viewing deposit addresses."})
+                _workspace = os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()
+                _db = None
+                try:
+                    _db = get_db()
+                    _binding = _db.execute(
+                        """SELECT b.id AS binding_id,b.user_id,b.provider_wallet_id,
+                                  b.provider_user_id,b.workspace_id
+                           FROM fystack_wallet_bindings b
+                           JOIN users u ON u.id=b.user_id
+                           WHERE LOWER(u.email)=? AND b.workspace_id=?
+                             AND b.wallet_purpose='user' AND b.ownership_status='verified'
+                           LIMIT 1""",
+                        (_email.lower(), _workspace),
+                    ).fetchone()
+                    if not _binding:
+                        _db.close(); _db = None
+                        return self._json(404, {
+                            "ok": False, "wallet_status": "not_provisioned",
+                            "addresses": [],
+                            "message": "A verified customer Hyper wallet has not been assigned to this account yet.",
+                        })
+                    _db.close(); _db = None
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Customer Hyper wallet could not be loaded."})
+
+                _supported_networks = {
+                    "BTC_MAINNET": {"BTC"},
+                    "ETHEREUM_MAINNET": {"ETH", "USDT"},
+                    "BSC_MAINNET": {"BNB", "USDT"},
+                    "SOL_MAINNET": {"SOL"},
+                    "TRON_MAINNET": {"TRX", "USDT"},
+                }
+                _address_types = {
+                    "BTC_MAINNET": "btc",
+                    "ETHEREUM_MAINNET": "evm",
+                    "BSC_MAINNET": "evm",
+                    "SOL_MAINNET": "sol",
+                    "TRON_MAINNET": "tron",
+                }
+                _client = FystackClient()
+                _fresh_rows = []
+                _warnings = []
+                try:
+                    _networks = _client.list_networks("")
+                except FystackAPIError:
+                    return self._json(502, {"error": "Fystack Production network catalog is temporarily unavailable."})
+                if not isinstance(_networks, list):
+                    return self._json(502, {"error": "Fystack Production returned an invalid network catalog."})
+
+                for _network in _networks:
+                    if not isinstance(_network, dict):
+                        continue
+                    _network_code = str(_network.get("internal_code") or "").upper()
+                    _allowed_symbols = _supported_networks.get(_network_code)
+                    if not _allowed_symbols:
+                        continue
+                    if (
+                        _network.get("is_testnet") is True
+                        or _network.get("disabled") is True
+                        or _network.get("is_rpc_active") is not True
+                        or str(_network.get("rpc_health_status") or "").lower() != "healthy"
+                    ):
+                        _warnings.append(_network_code + ": network is not healthy for deposits")
+                        continue
+                    _network_id = str(_network.get("id") or "")
+                    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _network_id):
+                        continue
+                    try:
+                        _assets = _client.list_assets("", _network_id)
+                    except FystackAPIError:
+                        _warnings.append(_network_code + ": asset catalog unavailable")
+                        continue
+                    for _asset in _assets:
+                        if not isinstance(_asset, dict):
+                            continue
+                        _symbol = str(_asset.get("symbol") or "").upper()
+                        if _symbol not in _allowed_symbols:
+                            continue
+                        if _asset.get("network_id") and str(_asset.get("network_id")) != _network_id:
+                            continue
+                        if _asset.get("is_whitelisted") is not True or _asset.get("disabled") is True:
+                            continue
+                        if _symbol != "USDT" and _asset.get("is_native") is not True:
+                            continue
+                        if _symbol == "USDT" and _network_code not in ("ETHEREUM_MAINNET", "BSC_MAINNET", "TRON_MAINNET"):
+                            continue
+                        _asset_id = str(_asset.get("id") or "")
+                        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _asset_id):
+                            continue
+                        try:
+                            _decimals = int(_asset.get("decimals", 8 if _symbol == "BTC" else 18))
+                        except (TypeError, ValueError):
+                            continue
+                        if _decimals < 0 or _decimals > 36:
+                            continue
+                        _address_type = str(_asset.get("address_type") or _address_types[_network_code]).lower()
+                        if _address_type not in ("btc", "evm", "tron", "sol"):
+                            continue
+                        try:
+                            _client.add_asset_to_wallet(str(_binding["provider_wallet_id"]), _asset_id)
+                            _provider_address = _client.get_deposit_address(
+                                str(_binding["provider_wallet_id"]), _asset_id, _address_type
+                            )
+                        except FystackAPIError:
+                            _warnings.append(_symbol + " " + _network_code + ": provider address is unavailable")
+                            continue
+                        if isinstance(_provider_address, dict) and isinstance(_provider_address.get("data"), dict):
+                            _provider_address = _provider_address["data"]
+                        _address = str(
+                            (_provider_address or {}).get("address")
+                            or (_provider_address or {}).get("deposit_address")
+                            or ""
+                        ).strip()
+                        if _address_type == "btc":
+                            _valid_address = is_bitcoin_mainnet_address(_address)
+                        elif _address_type == "evm":
+                            _valid_address = bool(re.fullmatch(r"0x[a-fA-F0-9]{40}", _address))
+                        elif _address_type == "tron":
+                            _valid_address = bool(re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", _address))
+                        else:
+                            _valid_address = bool(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", _address))
+                        if not _valid_address:
+                            _warnings.append(_symbol + " " + _network_code + ": provider returned an invalid address format")
+                            continue
+                        _fresh_rows.append({
+                            "network_code": _network_code,
+                            "network_name": str(_network.get("name") or _network_code),
+                            "network_id": _network_id,
+                            "asset_id": _asset_id,
+                            "symbol": _symbol,
+                            "asset_name": str(_asset.get("name") or _symbol),
+                            "decimals": _decimals,
+                            "address_type": _address_type,
+                            "address": _address,
+                            "qr_code": str((_provider_address or {}).get("qr_code") or ""),
+                        })
+
+                if not _fresh_rows:
+                    return self._json(503, {
+                        "error": "No whitelisted, healthy Fystack mainnet deposit assets are available for this Hyper wallet.",
+                        "wallet_status": "provisioned_assets_unavailable",
+                        "addresses": [],
+                        "warnings": _warnings[:10],
+                    })
+                _db = None
+                try:
+                    _db = get_db()
+                    _now = now_iso()
+                    for _item in _fresh_rows:
+                        _db.execute(
+                            """INSERT INTO fystack_deposit_addresses
+                               (id,wallet_binding_id,user_id,workspace_id,network_code,
+                                provider_network_id,provider_asset_id,asset_symbol,asset_name,
+                                asset_decimals,address_type,address,status,created_at,updated_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'active',?,?)
+                               ON CONFLICT (wallet_binding_id,network_code,provider_asset_id)
+                               DO UPDATE SET address=EXCLUDED.address,asset_symbol=EXCLUDED.asset_symbol,
+                                 asset_name=EXCLUDED.asset_name,asset_decimals=EXCLUDED.asset_decimals,
+                                 address_type=EXCLUDED.address_type,status='active',updated_at=EXCLUDED.updated_at""",
+                            (
+                                "fda-" + secrets.token_hex(12), _binding["binding_id"], _binding["user_id"],
+                                _workspace, _item["network_code"], _item["network_id"], _item["asset_id"],
+                                _item["symbol"], _item["asset_name"], _item["decimals"],
+                                _item["address_type"], _item["address"], _now, _now,
+                            ),
+                        )
+                    _db.commit()
+                    _balance_by_asset = {}
+                    _asset_rows = _db.execute(
+                        """SELECT network_code,provider_asset_id,asset_symbol,asset_decimals,
+                                  COALESCE(SUM(CASE WHEN entry_type='credit' THEN amount_base_units
+                                                    ELSE -amount_base_units END),0) AS balance_base_units
+                           FROM crypto_ledger_entries WHERE user_id=? GROUP BY
+                             network_code,provider_asset_id,asset_symbol,asset_decimals""",
+                        (str(_binding["user_id"]),),
+                    ).fetchall()
+                    for _balance_row in _asset_rows:
+                        _balance_by_asset[(str(_balance_row["network_code"]),str(_balance_row["provider_asset_id"]))] = int(_balance_row["balance_base_units"] or 0)
+                    _btc_rows = _db.execute(
+                        """SELECT provider_network_id,provider_asset_id,
+                                  COALESCE(SUM(CASE WHEN entry_type='credit' THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
+                           FROM bitcoin_ledger_entries WHERE user_id=? GROUP BY provider_network_id,provider_asset_id""",
+                        (str(_binding["user_id"]),),
+                    ).fetchall()
+                    for _btc_row in _btc_rows:
+                        _balance_by_asset[("BTC_MAINNET",str(_btc_row["provider_asset_id"]))] = int(_btc_row["balance_sats"] or 0)
+                    _db.close(); _db = None
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Fystack deposit addresses could not be saved to the customer account."})
+
+                for _item in _fresh_rows:
+                    _key = (_item["network_code"],_item["asset_id"])
+                    _base_units = _balance_by_asset.get(_key,0)
+                    _item["balance_base_units"] = str(_base_units)
+                    _item["balance"] = format(Decimal(_base_units) / (Decimal(10) ** _item["decimals"]), "f")
+                    _item["receiving_enabled"] = True
+                    _item["address_source"] = "fystack_production"
+                return self._json(200, {
+                    "ok": True,
+                    "wallet_status": "receiving_enabled",
+                    "wallet_type": "standard",
+                    "wallet_purpose": "user",
+                    "provider_wallet_id": str(_binding["provider_wallet_id"]),
+                    "deposits_enabled": True,
+                    "settlement_enabled": True,
+                    "addresses": _fresh_rows,
+                    "warnings": _warnings[:10],
+                    "refreshed_at": now_iso(),
+                })
+
             if path == "/api/bitcoin/wallet-status" and method == "GET":
                 _email = self._auth_email()
                 if not _email:
@@ -3526,9 +3753,11 @@ class H(BaseHTTPRequestHandler):
                     return self._json(503, {"error": "Fystack webhook inbox is not available; verify migration 202612240001"})
             # Health
             if path == "/api/capabilities" and method == "GET":
+                _fystack_receiving_enabled = bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT)
                 return self._json(200, {"ok": True, "deposits_enabled": ENABLE_DEPOSITS,
-                    "bitcoin_deposits_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
-                    "bitcoin_settlement_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
+                    "fystack_crypto_deposits_enabled": _fystack_receiving_enabled,
+                    "bitcoin_deposits_enabled": _fystack_receiving_enabled,
+                    "bitcoin_settlement_enabled": _fystack_receiving_enabled,
                     "bitcoin_withdrawals_enabled": ENABLE_FYSTACK_BTC_WITHDRAWALS,
                     "withdrawals_enabled": ENABLE_WITHDRAWALS,
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
