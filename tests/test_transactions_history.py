@@ -54,6 +54,21 @@ class FakeDB:
                 "provider_transaction_id": "provider-btc-1",
                 "created_at": "2026-12-18T13:00:00Z",
             }])
+        if "FROM bitcoin_withdrawal_requests" in sql:
+            return Cursor([
+                {
+                    "id": "btc-wd-pending", "amount_sats": 500_000,
+                    "destination_address": "bc1qcustomerdestination",
+                    "status": "pending_approval", "tx_hash": "",
+                    "created_at": "2026-12-18T13:30:00Z",
+                },
+                {
+                    "id": "btc-wd-completed", "amount_sats": 1_250_000,
+                    "destination_address": "bc1qcustomerdestination",
+                    "status": "completed", "tx_hash": "bc1providerdeposit",
+                    "created_at": "2026-12-18T13:15:00Z",
+                },
+            ])
         if "FROM crypto_ledger_entries" in sql:
             return Cursor([{
                 "id": "usdc-1", "network_code": "ETHEREUM_MAINNET", "asset_symbol": "USDC",
@@ -76,7 +91,7 @@ class TransactionHistoryTests(unittest.TestCase):
 
         self.assertEqual(
             {row["id"] for row in rows},
-            {"led-1", "dep-pending", "wd-1", "btc-1", "usdc-1"},
+            {"led-1", "dep-pending", "wd-1", "btc-1", "usdc-1", "btc-wd-pending"},
         )
         self.assertEqual(next(row for row in rows if row["id"] == "led-1")["status"], "Completed")
         self.assertEqual(next(row for row in rows if row["id"] == "dep-pending")["status"], "Pending")
@@ -93,6 +108,11 @@ class TransactionHistoryTests(unittest.TestCase):
         self.assertTrue(all(params[0] == "member@example.com" for _, params in db.calls[:4]))
         self.assertEqual(db.calls[4][1], ("internal-user-1", 100))
         self.assertEqual(db.calls[5][1], ("internal-user-1", 100))
+        self.assertEqual(db.calls[6][1], ("internal-user-1", 100))
+        pending_btc = next(row for row in rows if row["id"] == "btc-wd-pending")
+        self.assertEqual(pending_btc["status"], "Pending owner review")
+        self.assertEqual(pending_btc["amount"], "-0.00500000 BTC")
+        self.assertNotIn("btc-wd-completed", {row["id"] for row in rows})
         self.assertTrue(db.closed)
 
     def test_history_limit_is_clamped_and_output_does_not_include_account_email(self):
