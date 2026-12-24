@@ -750,17 +750,13 @@ def compute_balances(email, db=None):
     return {"deposits_total": deposits, "pnl_total": pnl, "invested_total": invested, "total_balance": total, "available": available, "total": total, "deposits": deposits, "pnl": pnl, "invested": invested, "pending_withdrawals": pending_wd, "reserved": pending_wd}
 
 def list_account_transactions(email, limit=100):
-    """Return a user's posted ledger movements plus non-posted deposit/withdrawal requests.
-
-    Ledger entries are authoritative for completed financial movements. Pending or
-    rejected requests are included from their request tables; completed requests are
-    not duplicated when their public transaction hash is already in the ledger.
-    """
+    """Return legacy, BTC and Fystack multi-asset movements for one customer."""
     email = str(email or "").lower().strip()
     try:
         limit = max(1, min(int(limit or 100), 200))
     except (TypeError, ValueError):
         limit = 100
+
     db = get_db()
     try:
         ledger_rows = db.execute(
@@ -775,6 +771,28 @@ def list_account_transactions(email, limit=100):
             "SELECT id,amount,currency,network,status,payout_hash,created_at FROM withdrawals WHERE email=? ORDER BY created_at DESC LIMIT ?",
             (email, limit),
         ).fetchall()
+        user_row = db.execute(
+            "SELECT id FROM users WHERE LOWER(email)=? LIMIT 1",
+            (email,),
+        ).fetchone()
+        user_id = str(user_row["id"]) if user_row else ""
+        bitcoin_rows = []
+        crypto_rows = []
+        if user_id:
+            bitcoin_rows = db.execute(
+                """SELECT id,network_code,amount_sats,entry_type,tx_hash,
+                          provider_transaction_id,created_at
+                   FROM bitcoin_ledger_entries
+                   WHERE user_id=? ORDER BY created_at DESC LIMIT ?""",
+                (user_id, limit),
+            ).fetchall()
+            crypto_rows = db.execute(
+                """SELECT id,network_code,asset_symbol,asset_decimals,amount_base_units,
+                          entry_type,tx_hash,provider_transaction_id,created_at
+                   FROM crypto_ledger_entries
+                   WHERE user_id=? ORDER BY created_at DESC LIMIT ?""",
+                (user_id, limit),
+            ).fetchall()
     finally:
         db.close()
 
@@ -798,9 +816,9 @@ def list_account_transactions(email, limit=100):
         transactions.append({
             "id": str(item.get("id") or ""),
             "type": label,
-            "detail": str(item.get("note") or tx_hash or f"{label} posted to account ledger"),
+            "detail": str(item.get("note") or tx_hash or (label + " posted to account ledger")),
             "date": str(item.get("created_at") or ""),
-            "amount": f"{sign}${abs(amount):,.2f}",
+            "amount": sign + "$" + format(abs(amount), ",.2f"),
             "amountNum": amount,
             "currency": "USD",
             "status": "Completed",
@@ -818,12 +836,14 @@ def list_account_transactions(email, limit=100):
         amount = float(item.get("amount") or 0)
         currency = str(item.get("currency") or "USD").upper()
         sign = "+" if amount >= 0 else "-"
+        network = str(item.get("network") or "")
+        detail = "Deposit • " + currency + ((" (" + network + ")") if network else "") + ((" • TX " + tx_hash) if tx_hash else "")
         transactions.append({
             "id": str(item.get("id") or ""),
             "type": "Deposit",
-            "detail": f"Deposit • {currency}" + (f" ({item.get('network')})" if item.get("network") else "") + (f" • TX {tx_hash}" if tx_hash else ""),
+            "detail": detail,
             "date": str(item.get("created_at") or ""),
-            "amount": f"{sign}{abs(amount):,.8f} {currency}",
+            "amount": sign + format(abs(amount), ",.8f") + " " + currency,
             "amountNum": amount,
             "currency": currency,
             "status": status,
@@ -840,12 +860,14 @@ def list_account_transactions(email, limit=100):
             continue
         amount = abs(float(item.get("amount") or 0))
         currency = str(item.get("currency") or "USD").upper()
+        network = str(item.get("network") or "")
+        detail = "Withdrawal • " + currency + ((" (" + network + ")") if network else "") + ((" • TX " + payout_hash) if payout_hash else "")
         transactions.append({
             "id": str(item.get("id") or ""),
             "type": "Withdrawal",
-            "detail": f"Withdrawal • {currency}" + (f" ({item.get('network')})" if item.get("network") else "") + (f" • TX {payout_hash}" if payout_hash else ""),
+            "detail": detail,
             "date": str(item.get("created_at") or ""),
-            "amount": f"-{amount:,.8f} {currency}",
+            "amount": "-" + format(amount, ",.8f") + " " + currency,
             "amountNum": -amount,
             "currency": currency,
             "status": status,
@@ -854,9 +876,71 @@ def list_account_transactions(email, limit=100):
             "source": "withdrawal_request",
         })
 
+    for row in bitcoin_rows:
+        item = dict(row)
+        sats = int(item.get("amount_sats") or 0)
+        if sats <= 0:
+            continue
+        entry_type = str(item.get("entry_type") or "").lower()
+        if entry_type not in ("credit", "debit"):
+            continue
+        sign = 1 if entry_type == "credit" else -1
+        amount_decimal = Decimal(sats) / Decimal(100_000_000)
+        tx_hash = str(item.get("tx_hash") or "").strip()
+        provider_id = str(item.get("provider_transaction_id") or "").strip()
+        network = str(item.get("network_code") or "BTC_MAINNET")
+        detail = "BTC • " + network + " • Fystack confirmed ledger entry" + ((" • TX " + tx_hash) if tx_hash else "")
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": "Deposit" if sign > 0 else "Withdrawal",
+            "detail": detail,
+            "date": str(item.get("created_at") or ""),
+            "amount": ("+" if sign > 0 else "-") + format(amount_decimal, ".8f") + " BTC",
+            "amountNum": float(amount_decimal) * sign,
+            "currency": "BTC",
+            "network": network,
+            "status": "Completed",
+            "reference": provider_id or str(item.get("id") or ""),
+            "txHash": tx_hash,
+            "baseUnits": str(sats),
+            "assetDecimals": 8,
+            "source": "bitcoin_ledger",
+        })
+
+    for row in crypto_rows:
+        item = dict(row)
+        base_units = int(item.get("amount_base_units") or 0)
+        decimals = int(item.get("asset_decimals") or 0)
+        entry_type = str(item.get("entry_type") or "").lower()
+        if base_units <= 0 or decimals < 0 or decimals > 36 or entry_type not in ("credit", "debit"):
+            continue
+        sign = 1 if entry_type == "credit" else -1
+        amount_decimal = Decimal(base_units) / (Decimal(10) ** decimals)
+        amount_text = format(amount_decimal, "." + str(decimals) + "f")
+        symbol = str(item.get("asset_symbol") or "").strip().upper()
+        network = str(item.get("network_code") or "").strip().upper()
+        tx_hash = str(item.get("tx_hash") or "").strip()
+        provider_id = str(item.get("provider_transaction_id") or "").strip()
+        detail = symbol + " • " + network + " • Fystack confirmed ledger entry" + ((" • TX " + tx_hash) if tx_hash else "")
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": "Deposit" if sign > 0 else "Withdrawal",
+            "detail": detail,
+            "date": str(item.get("created_at") or ""),
+            "amount": ("+" if sign > 0 else "-") + amount_text + " " + symbol,
+            "amountNum": float(amount_decimal) * sign,
+            "currency": symbol,
+            "network": network,
+            "status": "Completed",
+            "reference": provider_id or str(item.get("id") or ""),
+            "txHash": tx_hash,
+            "baseUnits": str(base_units),
+            "assetDecimals": decimals,
+            "source": "crypto_asset_ledger",
+        })
+
     transactions.sort(key=lambda item: str(item.get("date") or ""), reverse=True)
     return transactions[:limit]
-
 
 def add_ledger(email, typ, amount, note="", tx_hash="", created_by="system", db=None):
     own_db = db is None
