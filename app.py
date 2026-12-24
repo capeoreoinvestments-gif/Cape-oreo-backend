@@ -513,6 +513,7 @@ def init_db():
         "202612240001_fystack_bitcoin_wallets.sql",
         "202612240002_fystack_customer_wallet_provisioning.sql",
         "202612240003_active_customer_referral_codes.sql",
+        "202612240004_fystack_address_persistence_compat.sql",
     ):
         _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
         if os.path.isfile(_fystack_migration):
@@ -2729,8 +2730,24 @@ class H(BaseHTTPRequestHandler):
                         try: _db.rollback()
                         except Exception: pass
                     _error_type = type(_provision_error).__name__
-                    print("[fystack-provision] stage=" + _stage + " internal_error=" + _error_type)
-                    return self._json(503, {"error":"Customer Hyper wallet provisioning failed during " + _stage.replace("_", " ") + " (" + _error_type + "). The saved provisioning record was retained; no duplicate wallet was requested.","stage":_stage,"error_type":_error_type})
+                    _sqlstate = getattr(_provision_error, "sqlstate", None)
+                    _diag = getattr(_provision_error, "diag", None)
+                    _db_field = getattr(_diag, "column_name", None) if _diag else None
+                    _db_table = getattr(_diag, "table_name", None) if _diag else None
+                    _db_constraint = getattr(_diag, "constraint_name", None) if _diag else None
+                    _safe_detail = {
+                        "sqlstate": _sqlstate,
+                        "table": _db_table,
+                        "column": _db_field,
+                        "constraint": _db_constraint,
+                    }
+                    print("[fystack-provision] stage=" + _stage + " internal_error=" + _error_type + " db=" + json.dumps(_safe_detail,separators=(",",":")))
+                    return self._json(503, {
+                        "error":"Customer Hyper wallet provisioning failed during " + _stage.replace("_", " ") + " (" + _error_type + "). The saved provisioning record was retained; no duplicate wallet was requested.",
+                        "stage":_stage,
+                        "error_type":_error_type,
+                        "database_diagnostic":_safe_detail,
+                    })
                 finally:
                     if _db:
                         try: _db.close()
