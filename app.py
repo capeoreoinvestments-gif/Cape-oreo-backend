@@ -2375,7 +2375,7 @@ class H(BaseHTTPRequestHandler):
                 _customer_code = str(body.get("customer_referral_code", "") or "").strip().upper()
                 if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", _email):
                     return self._json(400, {"error": "A valid, verified customer email is required."})
-                if not re.fullmatch(r"CAPE-[0-9A-F]{8,32}", _customer_code):
+                if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{3,63}", _customer_code):
                     return self._json(400, {"error": "Load the customer's own active referral code before provisioning."})
                 if body.get("customer_relationship_confirmed") is not True:
                     return self._json(400, {"error": "Confirm that the customer identity and account relationship have been verified."})
