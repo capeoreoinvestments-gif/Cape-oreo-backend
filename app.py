@@ -1333,6 +1333,106 @@ class H(BaseHTTPRequestHandler):
                     "wallets": _safe_wallets,
                     "note": "Inventory is read-only. Provider identifiers do not establish customer ownership; every wallet remains unverified until independently reconciled.",
                 })
+            # Owner-only, read-only Fystack transaction reconciliation view.
+            # Address fields and provider wallet labels are deliberately excluded.
+            if path == "/api/owner/fystack/transactions" and method == "GET":
+                _owner_token = self.headers.get("X-Owner-Token", "")
+                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _direction = query.get("direction", ["in"])[0]
+                _statuses = query.get("status", ["pending", "confirmed", "failed"])
+                _limit_raw = query.get("limit", ["100"])[0]
+                _offset_raw = query.get("offset", ["0"])[0]
+                _date_from = query.get("date_from", [
+                    (datetime.now(timezone.utc).date() - timedelta(days=7)).isoformat()
+                ])[0]
+                _date_to = query.get("date_to", [None])[0]
+                _asset_id = query.get("asset_id", [None])[0]
+                _network_id = query.get("network_id", [None])[0]
+                try:
+                    _limit, _offset = int(_limit_raw), int(_offset_raw)
+                    if _limit < 1 or _limit > 100 or _offset < 0 or _offset > 100000:
+                        raise ValueError("limit must be 1–100 and offset must be 0–100000")
+                    if _direction not in ("in", "out"):
+                        raise ValueError("direction must be 'in' or 'out'")
+                    _allowed_statuses = {
+                        "pending", "broadcasting", "completed", "confirmed",
+                        "failed", "pending_approval", "rejected",
+                    }
+                    if not _statuses or len(_statuses) > 7 or any(_status not in _allowed_statuses for _status in _statuses):
+                        raise ValueError("Unsupported Fystack transaction status filter")
+                    for _date_value in (_date_from, _date_to):
+                        if _date_value:
+                            datetime.strptime(str(_date_value), "%Y-%m-%d")
+                    for _identifier in (_asset_id, _network_id):
+                        if _identifier and not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(_identifier)):
+                            raise ValueError("Invalid Fystack transaction filter identifier")
+                    _fystack = FystackClient()
+                    _result = _fystack.list_workspace_transactions(
+                        direction=_direction,
+                        statuses=_statuses,
+                        limit=_limit,
+                        offset=_offset,
+                        date_from=_date_from,
+                        date_to=_date_to,
+                        asset_id=_asset_id,
+                        network_id=_network_id,
+                    )
+                except (ValueError, TypeError) as exc:
+                    return self._json(400, {"error": str(exc)[:200]})
+                except FystackConfigurationError:
+                    return self._json(503, {"error": "Fystack Production credentials are not configured"})
+                except FystackAPIError:
+                    return self._json(503, {"error": "Fystack Production transaction records are unavailable"})
+                except Exception:
+                    return self._json(503, {"error": "Fystack Production transaction records are unavailable"})
+                _provider_rows = _result.get("data") if isinstance(_result, dict) else None
+                if not isinstance(_provider_rows, list):
+                    return self._json(502, {"error": "Fystack returned an unexpected transaction response format"})
+                _safe_transactions = []
+                for _tx in _provider_rows:
+                    if not isinstance(_tx, dict):
+                        continue
+                    _safe = {}
+                    for _key in (
+                        "id", "wallet_id", "asset_id", "network_id", "amount",
+                        "tx_hash", "direction", "status", "kyt_status",
+                        "created_at", "updated_at",
+                    ):
+                        _value = _tx.get(_key)
+                        if isinstance(_value, (str, int, float)) and not isinstance(_value, bool):
+                            _safe[_key] = str(_value)[:256] if isinstance(_value, str) else _value
+                    _block = _tx.get("block_number")
+                    if isinstance(_block, int) and not isinstance(_block, bool) and _block >= 0:
+                        _safe["block_number"] = _block
+                    _asset = _tx.get("asset")
+                    if isinstance(_asset, dict):
+                        if isinstance(_asset.get("symbol"), str):
+                            _safe["asset_symbol"] = _asset["symbol"][:32]
+                        if isinstance(_asset.get("decimals"), int) and 0 <= _asset["decimals"] <= 36:
+                            _safe["asset_decimals"] = _asset["decimals"]
+                    _network = _tx.get("network")
+                    if isinstance(_network, dict):
+                        if isinstance(_network.get("name"), str):
+                            _safe["network_name"] = _network["name"][:80]
+                        if isinstance(_network.get("chain_id"), (int, str)):
+                            _safe["chain_id"] = str(_network["chain_id"])[:64]
+                    if _safe.get("id") and _safe.get("wallet_id"):
+                        _safe_transactions.append(_safe)
+                return self._json(200, {
+                    "ok": True,
+                    "workspace_id": os.environ.get("FYSTACK_WORKSPACE_ID", "").strip(),
+                    "direction": _direction,
+                    "statuses": _statuses,
+                    "date_from": _date_from,
+                    "date_to": _date_to,
+                    "limit": _limit,
+                    "offset": _offset,
+                    "count": len(_safe_transactions),
+                    "transactions": _safe_transactions,
+                    "note": "Read-only provider evidence for reconciliation. This endpoint does not assign customers or credit the ledger. Confirm wallet ownership independently before linking any transaction to an internal account.",
+                })
             # Health
             if path == "/api/capabilities" and method == "GET":
                 return self._json(200, {"ok": True, "deposits_enabled": ENABLE_DEPOSITS, "withdrawals_enabled": ENABLE_WITHDRAWALS,

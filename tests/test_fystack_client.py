@@ -4,6 +4,7 @@ import hmac
 import os
 import sys
 import unittest
+import urllib.parse
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -120,6 +121,41 @@ class FystackClientTests(unittest.TestCase):
             "https://api.fystack.io/api/v1/workspaces/workspace-id/wallets?limit=25&offset=50",
         )
         self.assertEqual(captured["method"], "GET")
+
+
+
+    def test_workspace_transactions_use_bounded_query_and_repeated_status_filters(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with patch.object(client, "request", return_value={"success": True, "data": []}) as request:
+            result = client.list_workspace_transactions(
+                direction="in",
+                statuses=["pending", "confirmed"],
+                limit=75,
+                offset=25,
+                date_from="2026-12-01",
+                date_to="2026-12-24",
+            )
+        self.assertEqual(result, {"success": True, "data": []})
+        args = request.call_args.args
+        self.assertEqual(args[0], "GET")
+        path = args[1]
+        self.assertTrue(path.startswith("/workspaces/workspace-id/transactions?"))
+        parsed = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        self.assertEqual(parsed["direction"], ["in"])
+        self.assertEqual(parsed["status"], ["pending", "confirmed"])
+        self.assertEqual(parsed["limit"], ["75"])
+        self.assertEqual(parsed["offset"], ["25"])
+        self.assertEqual(parsed["date_from"], ["2026-12-01"])
+        self.assertEqual(parsed["date_to"], ["2026-12-24"])
+
+    def test_workspace_transactions_reject_invalid_direction_status_and_dates(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with self.assertRaises(ValueError):
+            client.list_workspace_transactions(direction="sideways")
+        with self.assertRaises(ValueError):
+            client.list_workspace_transactions(statuses=["unknown"])
+        with self.assertRaises(ValueError):
+            client.list_workspace_transactions(date_from="December 24")
 
     def test_workspace_wallet_inventory_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")

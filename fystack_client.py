@@ -123,6 +123,51 @@ class FystackClient:
         )
         return self.request("GET", path)
 
+
+    def list_workspace_transactions(
+        self,
+        direction: str = "in",
+        statuses=("pending", "confirmed", "failed"),
+        limit: int = 100,
+        offset: int = 0,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        asset_id: str | None = None,
+        network_id: str | None = None,
+    ):
+        """Read workspace transactions for reconciliation; always bounded by limit."""
+        if direction not in ("in", "out"):
+            raise ValueError("Transaction direction must be 'in' or 'out'.")
+        allowed_statuses = {
+            "pending", "broadcasting", "completed", "confirmed",
+            "failed", "pending_approval", "rejected",
+        }
+        if isinstance(statuses, str):
+            statuses = [statuses]
+        statuses = list(statuses or [])
+        if not statuses or len(statuses) > 7 or any(value not in allowed_statuses for value in statuses):
+            raise ValueError("Invalid Fystack transaction status filter.")
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, min(int(offset), 100000))
+        params = [("direction", direction)]
+        params.extend(("status", value) for value in statuses)
+        params.extend((("limit", limit), ("offset", offset)))
+        for label, value in (("date_from", date_from), ("date_to", date_to)):
+            if value:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value)):
+                    raise ValueError("Transaction date filters must use YYYY-MM-DD.")
+                params.append((label, str(value)))
+        for label, value in (("asset_id", asset_id), ("network_id", network_id)):
+            if value:
+                if not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(value)):
+                    raise ValueError("Invalid Fystack transaction filter identifier.")
+                params.append((label, str(value)))
+        query = urllib.parse.urlencode(params)
+        workspace = urllib.parse.quote(self.workspace_id, safe="")
+        return self.request(
+            "GET", f"/workspaces/{workspace}/transactions?{query}"
+        )
+
     def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
         wallet_id = str(wallet_id or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", wallet_id):
