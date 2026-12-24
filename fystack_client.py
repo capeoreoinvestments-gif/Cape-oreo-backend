@@ -111,16 +111,27 @@ class FystackClient:
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             raise FystackAPIError(503, "Fystack Production is temporarily unavailable.") from None
 
-    def create_user_wallet(self, name: str):
+    def create_user_wallet(self, name: str, sweep_task_id: str | None = None):
         name = str(name or "").strip()
         if not name or len(name) > 100:
             raise ValueError("Wallet name must contain 1–100 characters.")
-        # Fystack calls Hyper wallets "standard" in the REST API.
-        return self.request("POST", "/wallets", {
+        payload = {
             "name": name,
-            "wallet_type": "standard",
+            "wallet_type": "standard",  # Fystack's Hyper wallet.
             "wallet_purpose": "user",
-        })
+        }
+        if sweep_task_id:
+            sweep_task_id = str(sweep_task_id).strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", sweep_task_id):
+                raise ValueError("Fystack sweep task ID must be a UUID.")
+            payload["sweep_task_id"] = sweep_task_id
+        return self.request("POST", "/wallets", payload)
+
+    def get_wallet_creation_status(self, wallet_id: str):
+        wallet_id = str(wallet_id or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", wallet_id):
+            raise ValueError("Invalid Fystack wallet UUID.")
+        return self.request("GET", f"/wallets/creation-status/{urllib.parse.quote(wallet_id, safe='')}")
 
     def list_workspace_wallets(self, limit: int = 100, offset: int = 0):
         limit = max(1, min(int(limit), 100))

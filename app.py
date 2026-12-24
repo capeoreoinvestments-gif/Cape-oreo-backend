@@ -506,13 +506,17 @@ def init_db():
     # Apply the additive Fystack Bitcoin foundation migration at startup.
     # All objects are IF NOT EXISTS / ADD COLUMN IF NOT EXISTS and the
     # transaction is explicit; feature switches remain independently OFF.
-    _fystack_migration = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "supabase", "migrations", "202612240001_fystack_bitcoin_wallets.sql",
+    _fystack_migration_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "supabase", "migrations"
     )
-    if os.path.isfile(_fystack_migration):
-        with open(_fystack_migration, "r", encoding="utf-8") as _migration_file:
-            db.executescript(_migration_file.read())
+    for _migration_name in (
+        "202612240001_fystack_bitcoin_wallets.sql",
+        "202612240002_fystack_customer_wallet_provisioning.sql",
+    ):
+        _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
+        if os.path.isfile(_fystack_migration):
+            with open(_fystack_migration, "r", encoding="utf-8") as _migration_file:
+                db.executescript(_migration_file.read())
     # Seed plans + legal once (idempotent)
     try:
         _pc = db.execute("SELECT COUNT(*) c FROM plans").fetchone()["c"]
@@ -1778,13 +1782,28 @@ class H(BaseHTTPRequestHandler):
                     _wallet_id = _wallet.get("id")
                     if not isinstance(_wallet_id, str) or not _wallet_id.strip() or len(_wallet_id) > 128:
                         continue
+                    _wallet_type = _wallet.get("wallet_type") if _wallet.get("wallet_type") in ("standard", "mpc", "hd_mpc") else None
+                    _wallet_purpose = _wallet.get("wallet_purpose") if isinstance(_wallet.get("wallet_purpose"), str) else None
+                    _binding = _binding_map.get(_wallet_id)
+                    if _binding:
+                        _ownership_status = str(_binding.get("ownership_status", "unbound"))
+                    elif _wallet_type == "mpc" and _wallet_purpose == "general":
+                        _ownership_status = "treasury"
+                    else:
+                        _ownership_status = "unbound"
+                    _wallet_role = (
+                        "treasury" if _wallet_type == "mpc" and _wallet_purpose == "general"
+                        else "customer_hyper_deposit" if _wallet_type == "standard" and _wallet_purpose == "user"
+                        else "other"
+                    )
                     _safe = {
                         "wallet_id": _wallet_id.strip(),
-                        "wallet_type": _wallet.get("wallet_type") if _wallet.get("wallet_type") in ("standard", "mpc", "hd_mpc") else None,
-                        "wallet_purpose": _wallet.get("wallet_purpose") if isinstance(_wallet.get("wallet_purpose"), str) else None,
-                        "ownership_verified": str(_binding_map.get(_wallet_id, {}).get("ownership_status", "")) == "verified",
-                        "ownership_status": _binding_map.get(_wallet_id, {}).get("ownership_status", "unbound"),
-                        "internal_customer_id": _binding_map.get(_wallet_id, {}).get("user_id"),
+                        "wallet_type": _wallet_type,
+                        "wallet_purpose": _wallet_purpose,
+                        "wallet_role": _wallet_role,
+                        "ownership_verified": _ownership_status == "verified",
+                        "ownership_status": _ownership_status,
+                        "internal_customer_id": _binding.get("user_id") if _binding else None,
                     }
                     # Provider-specific ownership identifiers are surfaced only
                     # when the API actually supplies them; the documented list
@@ -2291,6 +2310,320 @@ class H(BaseHTTPRequestHandler):
                         try: _db.rollback(); _db.close()
                         except Exception: pass
                     return self._json(503, {"error": "Bitcoin withdrawal rejection could not be recorded"})
+
+            if path == "/api/owner/fystack/bitcoin-wallets/provision" and method == "POST":
+                _owner_ok, _owner_error = self._require_owner(body)
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _email = str(body.get("customer_email", "") or "").strip().lower()
+                _proof = str(body.get("ownership_verification_reference", "") or "").strip()
+                if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", _email):
+                    return self._json(400, {"error": "A valid, verified customer email is required."})
+                if len(_proof) < 5 or len(_proof) > 500:
+                    return self._json(400, {"error": "Provide the customer verification record reference."})
+                if body.get("customer_relationship_confirmed") is not True:
+                    return self._json(400, {"error": "Confirm that the customer identity and account relationship have been verified."})
+
+                _db = None
+                _provision_id = None
+                _workspace = os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()
+                _sweep_task_id = os.environ.get("FYSTACK_BTC_SWEEP_TASK_ID", "").strip() or None
+                try:
+                    if not _workspace:
+                        return self._json(503, {"error": "Fystack Production workspace is not configured."})
+                    _db = get_db()
+                    _user = _db.execute(
+                        "SELECT id,email FROM users WHERE LOWER(email)=? AND email_verified=1 AND status='Success'",
+                        (_email,),
+                    ).fetchone()
+                    if not _user:
+                        _db.close(); _db = None
+                        return self._json(404, {"error": "No active, email-verified Cape Oreo customer matches that email."})
+                    _user_id = str(_user["id"])
+                    _lock_key = "cape-fystack-customer-wallet:" + _workspace + ":" + _user_id
+                    _db.execute("SELECT pg_advisory_lock(hashtext(?))", (_lock_key,))
+                    _db.commit()
+
+                    _existing = _db.execute(
+                        """SELECT id,provider_wallet_id,ownership_status
+                           FROM fystack_wallet_bindings
+                           WHERE user_id=? AND workspace_id=? AND wallet_purpose='user'
+                           LIMIT 1""",
+                        (_user_id, _workspace),
+                    ).fetchone()
+                    if _existing:
+                        _address_row = _db.execute(
+                            """SELECT address,status FROM bitcoin_deposit_addresses
+                               WHERE wallet_binding_id=? AND user_id=? AND network_code='BTC_MAINNET'
+                               ORDER BY created_at DESC LIMIT 1""",
+                            (_existing["id"], _user_id),
+                        ).fetchone()
+                        _result = {
+                            "ok": True, "already_provisioned": True,
+                            "ownership_status": _existing["ownership_status"],
+                            "wallet_binding_id": _existing["id"],
+                            "provider_wallet_id": _existing["provider_wallet_id"],
+                            "address": _address_row["address"] if _address_row else None,
+                            "address_status": _address_row["status"] if _address_row else None,
+                            "customer_deposits_enabled": False,
+                        }
+                        _db.close(); _db = None
+                        return self._json(200, _result)
+
+                    _client = FystackClient()
+                    _networks = _client.list_networks("Bitcoin")
+                    _btc_networks = [
+                        n for n in _networks if isinstance(n, dict)
+                        and str(n.get("internal_code", "")).upper() == "BTC_MAINNET"
+                        and (n.get("is_testnet") is False or "is_testnet" not in n)
+                        and n.get("disabled") is False
+                        and n.get("is_rpc_active") is True
+                        and n.get("rpc_health_status") == "healthy"
+                    ]
+                    if len(_btc_networks) != 1:
+                        return self._json(409, {"error": "Fystack must report exactly one healthy Bitcoin Mainnet network."})
+                    _network = _btc_networks[0]
+                    _assets = _client.list_assets("BTC", _network.get("id"))
+                    _btc_assets = [
+                        a for a in _assets if isinstance(a, dict)
+                        and str(a.get("symbol", "")).upper() == "BTC"
+                        and a.get("network_id") == _network.get("id")
+                        and a.get("is_native") is True
+                        and a.get("is_whitelisted") is True
+                        and str(a.get("address_type", "")).lower() == "btc"
+                    ]
+                    if len(_btc_assets) != 1:
+                        return self._json(409, {"error": "Fystack must report exactly one whitelisted native BTC asset on Bitcoin Mainnet."})
+                    _asset = _btc_assets[0]
+
+                    _identity_digest = hashlib.sha256(
+                        (_workspace + ":" + _user_id).encode("utf-8")
+                    ).hexdigest()[:24]
+                    _wallet_name = "cape_customer_" + _identity_digest
+                    _provision = _db.execute(
+                        """SELECT id,deterministic_wallet_name,provider_wallet_id,sweep_task_id,status,last_error_code
+                           FROM fystack_wallet_provisioning
+                           WHERE user_id=? AND workspace_id=? FOR UPDATE""",
+                        (_user_id, _workspace),
+                    ).fetchone()
+                    _new_provision = _provision is None
+                    if _new_provision:
+                        _provision_id = "fyp-" + secrets.token_hex(12)
+                        _now = now_iso()
+                        _db.execute(
+                            """INSERT INTO fystack_wallet_provisioning
+                               (id,user_id,workspace_id,deterministic_wallet_name,
+                                ownership_verification_reference,sweep_task_id,status,created_at,updated_at)
+                               VALUES (?,?,?,?,?,?, 'creating',?,?)""",
+                            (_provision_id,_user_id,_workspace,_wallet_name,_proof,_sweep_task_id,_now,_now),
+                        )
+                        _db.commit()
+                        _provider_wallet_id = None
+                    else:
+                        _provision_id = str(_provision["id"])
+                        _wallet_name = str(_provision["deterministic_wallet_name"])
+                        _provider_wallet_id = _provision["provider_wallet_id"]
+                        if _provision["status"] == "failed":
+                            _db.close(); _db = None
+                            return self._json(409, {"error": "This customer wallet provisioning attempt is marked failed. Reconcile the existing provider wallet before retrying."})
+                        if _provision["sweep_task_id"] and _sweep_task_id and str(_provision["sweep_task_id"]) != _sweep_task_id:
+                            _sweep_task_id = str(_provision["sweep_task_id"])
+                        _db.commit()
+
+                    _provider_wallet = None
+                    if not _provider_wallet_id:
+                        for _offset in range(0, 5000, 100):
+                            _page = _client.list_workspace_wallets(limit=100, offset=_offset)
+                            _matches = [
+                                w for w in _page if isinstance(w, dict)
+                                and str(w.get("name", "")) == _wallet_name
+                            ]
+                            if _matches:
+                                if len(_matches) != 1:
+                                    return self._json(409, {"error": "Multiple provider wallets match this customer provisioning name. Manual reconciliation is required."})
+                                _provider_wallet = _matches[0]
+                                break
+                            if len(_page) < 100:
+                                break
+                        if _provider_wallet:
+                            _provider_wallet_id = str(_provider_wallet.get("id", "") or "")
+                            if (
+                                _provider_wallet.get("wallet_type") != "standard"
+                                or _provider_wallet.get("wallet_purpose") != "user"
+                            ):
+                                return self._json(409, {"error": "The existing matching provider wallet is not a Hyper user wallet."})
+                            try:
+                                _existing_value = float(_provider_wallet["value_usd"])
+                            except (KeyError, TypeError, ValueError):
+                                _existing_value = float("inf")
+                            if _existing_value != 0 or bool(_provider_wallet.get("top_assets")):
+                                return self._json(409, {"error": "The matching Hyper wallet already has assets or value and cannot be assigned as a new customer deposit wallet."})
+                            _db.execute(
+                                """UPDATE fystack_wallet_provisioning
+                                   SET provider_wallet_id=?,status='created',updated_at=? WHERE id=?""",
+                                (_provider_wallet_id,now_iso(),_provision_id),
+                            )
+                            _db.commit()
+                        elif not _new_provision and str(_provision["last_error_code"] or "") in ("provider_create_pending", "provider_wallet_id_missing"):
+                            # A prior create response may have been lost after Fystack accepted it.
+                            # Wait for the deterministic wallet to appear instead of creating a duplicate.
+                            return self._json(202, {"ok": True, "status": "creating", "message": "Customer Hyper wallet creation is still reconciling in Fystack. Refresh shortly; no duplicate wallet will be requested."})
+                        else:
+                            try:
+                                _created = _client.create_user_wallet(_wallet_name, _sweep_task_id)
+                            except FystackAPIError as _create_error:
+                                if 400 <= int(getattr(_create_error, "status", 503)) < 500:
+                                    _db.execute(
+                                        "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code='provider_create_rejected',updated_at=? WHERE id=?",
+                                        (now_iso(),_provision_id),
+                                    )
+                                    _db.commit()
+                                    return self._json(503, {"error": "Fystack rejected the Hyper wallet creation request. No customer wallet was bound."})
+                                # The provider may have accepted the create before the connection failed.
+                                # Keep the deterministic provisioning record so the next request checks inventory.
+                                _db.execute(
+                                    "UPDATE fystack_wallet_provisioning SET last_error_code='provider_create_pending',updated_at=? WHERE id=?",
+                                    (now_iso(),_provision_id),
+                                )
+                                _db.commit()
+                                return self._json(202, {"ok": True, "status": "creating", "message": "Fystack wallet creation is being reconciled. Refresh shortly; the system will reuse a matching wallet and will not issue a duplicate."})
+                            _provider_wallet_id = str((_created or {}).get("wallet_id") or (_created or {}).get("id") or "")
+                            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _provider_wallet_id):
+                                _db.execute(
+                                    "UPDATE fystack_wallet_provisioning SET last_error_code='provider_wallet_id_missing',updated_at=? WHERE id=?",
+                                    (now_iso(),_provision_id),
+                                )
+                                _db.commit()
+                                return self._json(202, {"ok": True, "status": "creating", "message": "Fystack accepted the wallet request. The provider inventory is being reconciled before binding."})
+                            _db.execute(
+                                """UPDATE fystack_wallet_provisioning
+                                   SET provider_wallet_id=?,status='created',last_error_code=NULL,updated_at=?
+                                   WHERE id=?""",
+                                (_provider_wallet_id,now_iso(),_provision_id),
+                            )
+                            _db.commit()
+
+                    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(_provider_wallet_id or "")):
+                        return self._json(202, {"ok": True, "status": "creating", "message": "Fystack customer wallet is not ready yet. Refresh shortly; the provisioning record prevents duplicates."})
+
+                    _creation = _client.get_wallet_creation_status(_provider_wallet_id)
+                    _creation_status = str((_creation or {}).get("status", "")).lower()
+                    if _creation_status == "error":
+                        _db.execute(
+                            "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code='provider_creation_failed',updated_at=? WHERE id=?",
+                            (now_iso(),_provision_id),
+                        )
+                        _db.commit()
+                        return self._json(409, {"error": "Fystack reported that this customer Hyper wallet could not be created."})
+                    if _creation_status != "success":
+                        return self._json(202, {"ok": True, "status": "creating", "message": "Fystack is finishing the customer Hyper wallet. Refresh shortly."})
+
+                    _address_result = _client.get_btc_deposit_address(_provider_wallet_id, _asset.get("id"))
+                    _address = str((_address_result or {}).get("address", "") or "").strip()
+                    if not is_bitcoin_mainnet_address(_address):
+                        return self._json(502, {"error": "Fystack did not return a valid Bitcoin Mainnet deposit address. The wallet remains safely unbound."})
+
+                    _db.execute("BEGIN")
+                    _current_user = _db.execute(
+                        "SELECT id FROM users WHERE id=? AND email_verified=1 AND status='Success'",
+                        (_user_id,),
+                    ).fetchone()
+                    if not _current_user:
+                        _db.rollback()
+                        return self._json(409, {"error": "Customer account is no longer active and email-verified."})
+                    _existing = _db.execute(
+                        """SELECT id FROM fystack_wallet_bindings
+                           WHERE (user_id=? AND workspace_id=? AND wallet_purpose='user')
+                              OR provider_wallet_id=? LIMIT 1""",
+                        (_user_id,_workspace,_provider_wallet_id),
+                    ).fetchone()
+                    if _existing:
+                        _db.rollback()
+                        return self._json(409, {"error": "This customer or provider wallet already has a binding. Refresh inventory before proceeding."})
+                    _binding_id = "fwb-" + secrets.token_hex(12)
+                    _address_id = "btc-" + secrets.token_hex(12)
+                    _now = now_iso()
+                    _db.execute(
+                        """INSERT INTO fystack_wallet_bindings
+                           (id,user_id,workspace_id,provider_wallet_id,provider_user_id,
+                            wallet_type,wallet_purpose,ownership_status,ownership_verified_at,
+                            ownership_verified_by,ownership_verification_reference,created_at,updated_at)
+                           VALUES (?,?,?,?,NULL,'standard','user','verified',?,'owner',?,?,?)""",
+                        (_binding_id,_user_id,_workspace,_now,_proof,_now,_now),
+                    )
+                    _db.execute(
+                        """INSERT INTO bitcoin_deposit_addresses
+                           (id,wallet_binding_id,user_id,network_code,provider_network_id,
+                            provider_asset_id,address_type,address,status,created_at)
+                           VALUES (?,?,?,'BTC_MAINNET',?,?,'btc',?,'active',?)""",
+                        (_address_id,_binding_id,_user_id,_network["id"],_asset["id"],_address,_now),
+                    )
+                    _db.execute(
+                        """UPDATE fystack_wallet_provisioning
+                           SET provider_wallet_id=?,status='bound',last_error_code=NULL,updated_at=? WHERE id=?""",
+                        (_provider_wallet_id,_now,_provision_id),
+                    )
+                    self._audit_in_transaction(
+                        _db,"owner","fystack_customer_hyper_wallet_provisioned",_provider_wallet_id,
+                        json.dumps({
+                            "customer_user_id":_user_id,
+                            "wallet_binding_id":_binding_id,
+                            "provider_wallet_id":_provider_wallet_id,
+                            "wallet_type":"standard",
+                            "wallet_purpose":"user",
+                            "network_code":"BTC_MAINNET",
+                            "provider_network_id":_network["id"],
+                            "provider_asset_id":_asset["id"],
+                            "ownership_verification_reference":_proof,
+                            "sweep_task_attached":bool(_sweep_task_id),
+                        },separators=(",",":")),
+                        self._ip(),
+                    )
+                    _db.commit()
+                    return self._json(201,{
+                        "ok":True,
+                        "created":True,
+                        "wallet_type":"standard",
+                        "wallet_role":"customer_hyper_deposit",
+                        "ownership_status":"verified",
+                        "wallet_binding_id":_binding_id,
+                        "provider_wallet_id":_provider_wallet_id,
+                        "customer_email":_email,
+                        "network":"BTC_MAINNET",
+                        "asset":"BTC",
+                        "address":_address,
+                        "sweep_task_attached":bool(_sweep_task_id),
+                        "automatic_treasury_sweep":"configured" if _sweep_task_id else "not_configured",
+                        "customer_deposits_enabled":False,
+                    })
+                except FystackConfigurationError:
+                    return self._json(503, {"error":"Fystack Production credentials are not configured."})
+                except FystackAPIError as _provider_error:
+                    if _provision_id and _db:
+                        try:
+                            if 400 <= int(getattr(_provider_error, "status", 503)) < 500 and not _provider_wallet_id:
+                                _db.execute(
+                                    "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code='provider_request_rejected',updated_at=? WHERE id=?",
+                                    (now_iso(),_provision_id),
+                                )
+                            else:
+                                _db.execute(
+                                    "UPDATE fystack_wallet_provisioning SET last_error_code='provider_request_pending',updated_at=? WHERE id=?",
+                                    (now_iso(),_provision_id),
+                                )
+                            _db.commit()
+                        except Exception:
+                            pass
+                    return self._json(503, {"error":"Fystack Production wallet or Bitcoin address service is temporarily unavailable. Existing provider wallet requests are retained for reconciliation."})
+                except Exception:
+                    if _db:
+                        try: _db.rollback()
+                        except Exception: pass
+                    return self._json(503, {"error":"Customer Hyper wallet provisioning could not be completed. No duplicate wallet will be requested on retry."})
+                finally:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
 
             if path == "/api/owner/fystack/bitcoin-addresses/assign" and method == "POST":
                 _owner_ok, _owner_error = self._require_owner(body)
