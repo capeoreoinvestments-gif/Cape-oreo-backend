@@ -515,7 +515,8 @@ def init_db():
         "202612240002_fystack_customer_wallet_provisioning.sql",
         "202612240003_active_customer_referral_codes.sql",
         "202612240004_fystack_address_persistence_compat.sql",
-        "202612240005_btc_withdrawal_treasury_wallet.sql",\n        "202612240006_fystack_multichain_deposits.sql",
+        "202612240005_btc_withdrawal_treasury_wallet.sql",
+        "202612240006_fystack_multichain_deposits.sql",
     ):
         _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
         if os.path.isfile(_fystack_migration):
