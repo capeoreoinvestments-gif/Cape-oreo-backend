@@ -1704,7 +1704,8 @@ class H(BaseHTTPRequestHandler):
                     _db = get_db()
                     _row = _db.execute(
                         """SELECT a.address, a.network_code, a.provider_asset_id,
-                                  a.provider_network_id, b.wallet_type, b.wallet_purpose
+                                  a.provider_network_id, a.user_id, b.id AS binding_id,
+                                  b.wallet_type, b.wallet_purpose
                            FROM bitcoin_deposit_addresses a
                            JOIN fystack_wallet_bindings b
                              ON b.id=a.wallet_binding_id AND b.user_id=a.user_id
@@ -1734,25 +1735,16 @@ class H(BaseHTTPRequestHandler):
                         """SELECT provider_transaction_id, tx_hash, amount_sats,
                                   block_height, created_at
                            FROM bitcoin_ledger_entries
-                           WHERE user_id=? AND wallet_binding_id=(
-                             SELECT id FROM fystack_wallet_bindings
-                             WHERE provider_wallet_id=(
-                               SELECT b.provider_wallet_id
-                               FROM fystack_wallet_bindings b
-                               JOIN bitcoin_deposit_addresses a2 ON a2.wallet_binding_id=b.id
-                               WHERE a2.address=? AND b.ownership_status='verified'
-                               LIMIT 1
-                             ) LIMIT 1
-                           )
+                           WHERE user_id=? AND wallet_binding_id=?
                            ORDER BY created_at DESC LIMIT 20""",
-                        (_db.execute("SELECT id FROM users WHERE LOWER(email)=?", (_email.lower(),)).fetchone()["id"], _row["address"]),
+                        (_row["user_id"], _row["binding_id"]),
                     ).fetchall()
                     _balance_row = _db.execute(
                         """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
                                   THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
                            FROM bitcoin_ledger_entries
-                           WHERE user_id=(SELECT id FROM users WHERE LOWER(email)=?)""",
-                        (_email.lower(),),
+                           WHERE user_id=? AND wallet_binding_id=?""",
+                        (_row["user_id"], _row["binding_id"]),
                     ).fetchone()
                     _balance_sats = int(_balance_row["balance_sats"] or 0)
                     _receiving_enabled = bool(
