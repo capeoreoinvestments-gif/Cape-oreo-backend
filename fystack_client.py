@@ -1,0 +1,216 @@
+"""Server-side Fystack Production API client for Cape Oreo Investments.
+
+Credentials are read only from the backend environment. Never log API credentials,
+signatures, request bodies, wallet addresses, or provider response bodies.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+BASE_URL = "https://api.fystack.io/api/v1"
+
+
+class FystackConfigurationError(RuntimeError):
+    pass
+
+
+class FystackAPIError(RuntimeError):
+    def __init__(self, status: int, message: str = "Fystack request failed"):
+        super().__init__(message)
+        self.status = status
+
+
+def compute_signature(api_secret: str, method: str, path: str,
+                      timestamp: str, body: str = "") -> str:
+    canonical = (
+        f"method={method.upper()}&path={path}"
+        f"&timestamp={timestamp}&body={body}"
+    )
+    digest_hex = hmac.new(
+        api_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return base64.b64encode(digest_hex.encode("ascii")).decode("ascii")
+
+
+class FystackClient:
+    """Production-only HMAC client. No sandbox fallback or browser credentials."""
+
+    def __init__(self, api_key: str | None = None,
+                 api_secret: str | None = None,
+                 workspace_id: str | None = None,
+                 timeout: float = 12.0):
+        self.api_key = (api_key or os.environ.get("FYSTACK_API_KEY", "")).strip()
+        self.api_secret = (api_secret or os.environ.get("FYSTACK_API_SECRET", "")).strip()
+        self.workspace_id = (workspace_id or os.environ.get("FYSTACK_WORKSPACE_ID", "")).strip()
+        self.timeout = max(1.0, min(float(timeout), 30.0))
+        if not self.api_key or not self.api_secret or not self.workspace_id:
+            raise FystackConfigurationError(
+                "Fystack Production credentials are not fully configured."
+            )
+
+    def request(self, method: str, path: str, payload: dict | None = None):
+        if (not isinstance(path, str) or not path.startswith("/")
+                or path.startswith("//") or "://" in path
+                or "\r" in path or "\n" in path):
+            raise ValueError("Invalid Fystack API path.")
+        method = method.upper()
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) if payload is not None else ""
+        timestamp = str(int(time.time()))
+        # Fystack's canonical request path includes the /api/v1 prefix and
+        # excludes the query string. The transmitted URL still retains queries.
+        endpoint_path = urllib.parse.urlsplit(path)
+        base_path = urllib.parse.urlsplit(BASE_URL).path.rstrip("/")
+        canonical_path = base_path + urllib.parse.unquote(endpoint_path.path)
+        signature = compute_signature(self.api_secret, method, canonical_path, timestamp, body)
+        headers = {
+            "Accept": "application/json",
+            "ACCESS-API-KEY": self.api_key,
+            "ACCESS-TIMESTAMP": timestamp,
+            "ACCESS-SIGN": signature,
+        }
+        data = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data = body.encode("utf-8")
+        req = urllib.request.Request(BASE_URL + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+                raw = response.read(1_000_001)
+                if len(raw) > 1_000_000:
+                    raise FystackAPIError(response.status, "Fystack response exceeded size limit.")
+                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                # Standard Fystack API responses use {success, message, code, data}.
+                # SDK methods return response.data. Normalize the envelope here;
+                # individual endpoints validate the shape of their data below.
+                if isinstance(parsed, dict) and "success" in parsed:
+                    if parsed.get("success") is not True or "data" not in parsed:
+                        raise FystackAPIError(response.status, "Fystack rejected the request.")
+                    return parsed["data"]
+                if isinstance(parsed, (dict, list)):
+                    return parsed
+                raise FystackAPIError(response.status, "Fystack returned an unexpected response format.")
+        except urllib.error.HTTPError as exc:
+            raise FystackAPIError(exc.code) from None
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            raise FystackAPIError(503, "Fystack Production is temporarily unavailable.") from None
+
+    def create_user_wallet(self, name: str):
+        name = str(name or "").strip()
+        if not name or len(name) > 100:
+            raise ValueError("Wallet name must contain 1–100 characters.")
+        # Fystack calls Hyper wallets "standard" in the REST API.
+        return self.request("POST", "/wallets", {
+            "name": name,
+            "wallet_type": "standard",
+            "wallet_purpose": "user",
+        })
+
+    def list_workspace_wallets(self, limit: int = 100, offset: int = 0):
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
+        query = urllib.parse.urlencode({"limit": limit, "offset": offset})
+        path = (
+            f"/workspaces/{urllib.parse.quote(self.workspace_id, safe='')}/wallets"
+            f"?{query}"
+        )
+        result = self.request("GET", path)
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected wallet inventory format.")
+        return result
+
+
+    def list_workspace_transactions(
+        self,
+        direction: str = "in",
+        statuses=("pending", "confirmed", "failed"),
+        limit: int = 100,
+        offset: int = 0,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        asset_id: str | None = None,
+        network_id: str | None = None,
+    ):
+        """Read workspace transactions for reconciliation; always bounded by limit."""
+        if direction not in ("in", "out"):
+            raise ValueError("Transaction direction must be 'in' or 'out'.")
+        allowed_statuses = {
+            "pending", "broadcasting", "completed", "confirmed",
+            "failed", "pending_approval", "rejected",
+        }
+        if isinstance(statuses, str):
+            statuses = [statuses]
+        statuses = list(statuses or [])
+        if not statuses or len(statuses) > 7 or any(value not in allowed_statuses for value in statuses):
+            raise ValueError("Invalid Fystack transaction status filter.")
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, min(int(offset), 100000))
+        params = [("direction", direction)]
+        params.extend(("status", value) for value in statuses)
+        params.extend((("limit", limit), ("offset", offset)))
+        for label, value in (("date_from", date_from), ("date_to", date_to)):
+            if value:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(value)):
+                    raise ValueError("Transaction date filters must use YYYY-MM-DD.")
+                params.append((label, str(value)))
+        for label, value in (("asset_id", asset_id), ("network_id", network_id)):
+            if value:
+                if not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(value)):
+                    raise ValueError("Invalid Fystack transaction filter identifier.")
+                params.append((label, str(value)))
+        query = urllib.parse.urlencode(params)
+        workspace = urllib.parse.quote(self.workspace_id, safe="")
+        result = self.request(
+            "GET", f"/workspaces/{workspace}/transactions?{query}"
+        )
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected transaction list format.")
+        return result
+
+    def list_networks(self, search: str = "Bitcoin"):
+        """Read Fystack network catalog so mainnet is selected by provider ID."""
+        query = urllib.parse.urlencode({"search": str(search or "Bitcoin")[:80]})
+        result = self.request("GET", f"/networks?{query}")
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected network catalog format.")
+        return result
+
+    def list_assets(self, search: str = "BTC", network_id: str | None = None):
+        """Read Fystack asset catalog with an optional exact network filter."""
+        params = [("search", str(search or "BTC")[:80])]
+        if network_id:
+            if not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(network_id)):
+                raise ValueError("Invalid Fystack network identifier.")
+            params.append(("network_id", str(network_id)))
+        query = urllib.parse.urlencode(params)
+        result = self.request("GET", f"/assets?{query}")
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            raise FystackAPIError(502, "Fystack returned an unexpected asset catalog format.")
+        return result
+
+    def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
+        wallet_id = str(wallet_id or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", wallet_id):
+            raise ValueError("Invalid Fystack wallet UUID.")
+        query = {"address_type": "btc"}
+        if asset_id:
+            asset_id = str(asset_id).strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", asset_id):
+                raise ValueError("Invalid Fystack asset UUID.")
+            query["asset_id"] = asset_id
+        suffix = urllib.parse.urlencode(query)
+        return self.request("GET", f"/wallets/{wallet_id}/deposit-address?{suffix}")
+
+    def get_webhook_verification_key(self):
+        return self.request(
+            "GET",
+            f"/workspaces/{urllib.parse.quote(self.workspace_id, safe='')}/webhook-verification-key",
+        )
