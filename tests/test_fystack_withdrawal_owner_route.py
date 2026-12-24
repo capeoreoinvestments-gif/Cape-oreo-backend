@@ -136,6 +136,17 @@ class Provider:
         self.amount = amount
         self.calls = []
 
+    def request_btc_withdrawal(self, wallet_id, asset_id, amount_sats, recipient_address, idempotency_key):
+        self.calls.append(("submit", wallet_id, asset_id, amount_sats, recipient_address, idempotency_key))
+        return {
+            "id": PROVIDER_WITHDRAWAL_ID,
+            "wallet_id": wallet_id,
+            "asset_id": asset_id,
+            "amount": format(amount_sats / 100_000_000, ".8f"),
+            "recipient_address": recipient_address,
+            "status": "PENDING_APPROVAL",
+        }
+
     def get_withdrawal_status(self, wallet_id, withdrawal_id):
         self.calls.append(("status", wallet_id, withdrawal_id))
         return {
@@ -191,20 +202,25 @@ class BitcoinWithdrawalOwnerRouteTests(unittest.TestCase):
             "request_fingerprint": row["request_fingerprint"],
         }
 
-    def test_owner_approval_is_fingerprint_bound_and_does_not_submit_provider_request(self):
+    def test_owner_approval_is_fingerprint_bound_and_submits_one_idempotent_fystack_request(self):
         row = make_row()
         db = ApprovalDB(row)
+        provider_db = ApprovalDB(row)
+        provider = Provider("PENDING_APPROVAL")
         request = Request("/api/owner/fystack/bitcoin-withdrawals/approve", self.body_for(row))
         with patch.object(backend.H, "_request_guard", return_value=None):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_WITHDRAWALS", True):
-                with patch.object(backend, "get_db", return_value=db):
-                    with patch.object(backend, "FystackClient", side_effect=AssertionError("approval must not submit a provider payout")):
+                with patch.object(backend, "get_db", side_effect=[db, provider_db]):
+                    with patch.object(backend, "FystackClient", return_value=provider):
                         result = backend.H._route(request, "POST")
-        self.assertEqual(result[0], 200)
-        self.assertEqual(result[1]["status"], "owner_approved")
-        self.assertEqual(result[1]["provider_idempotency_key"], row["provider_idempotency_key"])
-        self.assertEqual(db.row["status"], "owner_approved")
-        self.assertEqual(db.commits, 1)
+        self.assertEqual(result[0], 202)
+        self.assertEqual(result[1]["status"], "provider_pending_approval")
+        self.assertEqual(result[1]["provider_withdrawal_id"], PROVIDER_WITHDRAWAL_ID)
+        self.assertEqual(provider.calls[0], (
+            "submit", WALLET_ID, ASSET_ID, 12_500_000, DESTINATION,
+            row["provider_idempotency_key"],
+        ))
+        self.assertEqual(provider_db.row["provider_withdrawal_id"], PROVIDER_WITHDRAWAL_ID)
 
     def test_owner_approval_rejects_changed_fingerprint(self):
         row = make_row()
