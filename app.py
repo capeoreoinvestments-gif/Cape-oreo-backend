@@ -2728,6 +2728,14 @@ class H(BaseHTTPRequestHandler):
                                ORDER BY created_at DESC LIMIT 1""",
                             (_existing["id"], _user_id),
                         ).fetchone()
+                        _provisioning_state = _db.execute(
+                            """SELECT sweep_task_id FROM fystack_wallet_provisioning
+                               WHERE user_id=? AND workspace_id=? LIMIT 1""",
+                            (_user_id, _workspace),
+                        ).fetchone()
+                        _sweep_attached = bool(
+                            _provisioning_state and _provisioning_state["sweep_task_id"]
+                        )
                         _result = {
                             "ok": True, "already_provisioned": True,
                             "ownership_status": _existing["ownership_status"],
@@ -2736,6 +2744,8 @@ class H(BaseHTTPRequestHandler):
                             "address": _address_row["address"] if _address_row else None,
                             "address_status": _address_row["status"] if _address_row else None,
                             "customer_deposits_enabled": bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT),
+                            "sweep_task_attached": _sweep_attached,
+                            "automatic_treasury_sweep": "configured" if _sweep_attached else "not_configured",
                         }
                         _db.close(); _db = None
                         return self._json(200, _result)
