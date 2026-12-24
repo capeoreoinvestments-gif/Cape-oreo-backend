@@ -2384,6 +2384,8 @@ class H(BaseHTTPRequestHandler):
                 _provision_id = None
                 _workspace = os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()
                 _sweep_task_id = os.environ.get("FYSTACK_BTC_SWEEP_TASK_ID", "").strip() or None
+                _stage = "initialization"
+                _creation_status_from_create = ""
                 try:
                     if not _workspace:
                         return self._json(503, {"error": "Fystack Production workspace is not configured."})
@@ -2442,6 +2444,7 @@ class H(BaseHTTPRequestHandler):
                         return self._json(200, _result)
 
                     _client = FystackClient()
+                    _stage = "network_catalog"
                     _networks = _client.list_networks("Bitcoin")
                     _btc_networks = [
                         n for n in _networks if isinstance(n, dict)
@@ -2454,6 +2457,7 @@ class H(BaseHTTPRequestHandler):
                     if len(_btc_networks) != 1:
                         return self._json(409, {"error": "Fystack must report exactly one healthy Bitcoin Mainnet network."})
                     _network = _btc_networks[0]
+                    _stage = "btc_asset_catalog"
                     _assets = _client.list_assets("BTC", _network.get("id"))
                     _btc_assets = [
                         a for a in _assets if isinstance(a, dict)
@@ -2503,6 +2507,7 @@ class H(BaseHTTPRequestHandler):
 
                     _provider_wallet = None
                     if not _provider_wallet_id:
+                        _stage = "wallet_inventory"
                         for _offset in range(0, 5000, 100):
                             _page = _client.list_workspace_wallets(limit=100, offset=_offset)
                             _matches = [
@@ -2541,6 +2546,7 @@ class H(BaseHTTPRequestHandler):
                             return self._json(202, {"ok": True, "status": "creating", "message": "Customer Hyper wallet creation is still reconciling in Fystack. Refresh shortly; no duplicate wallet will be requested."})
                         else:
                             try:
+                                _stage = "wallet_creation"
                                 _created = _client.create_user_wallet(_wallet_name, _sweep_task_id)
                             except FystackAPIError as _create_error:
                                 if 400 <= int(getattr(_create_error, "status", 503)) < 500:
@@ -2559,6 +2565,7 @@ class H(BaseHTTPRequestHandler):
                                 _db.commit()
                                 return self._json(202, {"ok": True, "status": "creating", "message": "Fystack wallet creation is being reconciled. Refresh shortly; the system will reuse a matching wallet and will not issue a duplicate."})
                             _provider_wallet_id = str((_created or {}).get("wallet_id") or (_created or {}).get("id") or "")
+                            _creation_status_from_create = str((_created or {}).get("status", "") or "").strip().lower()
                             if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _provider_wallet_id):
                                 _db.execute(
                                     "UPDATE fystack_wallet_provisioning SET last_error_code='provider_wallet_id_missing',updated_at=? WHERE id=?",
@@ -2577,7 +2584,13 @@ class H(BaseHTTPRequestHandler):
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(_provider_wallet_id or "")):
                         return self._json(202, {"ok": True, "status": "creating", "message": "Fystack customer wallet is not ready yet. Refresh shortly; the provisioning record prevents duplicates."})
 
-                    _creation = _client.get_wallet_creation_status(_provider_wallet_id)
+                    if _creation_status_from_create == "success":
+                        # Fystack documents Hyper/standard wallets as immediately ready.
+                        # Use the successful create response rather than adding an unnecessary provider round trip.
+                        _creation = {"wallet_id": _provider_wallet_id, "status": "success"}
+                    else:
+                        _stage = "wallet_creation_status"
+                        _creation = _client.get_wallet_creation_status(_provider_wallet_id)
                     _creation_status = str((_creation or {}).get("status", "")).lower()
                     if _creation_status == "error":
                         _db.execute(
@@ -2589,6 +2602,7 @@ class H(BaseHTTPRequestHandler):
                     if _creation_status != "success":
                         return self._json(202, {"ok": True, "status": "creating", "message": "Fystack is finishing the customer Hyper wallet. Refresh shortly."})
 
+                    _stage = "btc_deposit_address"
                     _address_result = _client.get_btc_deposit_address(_provider_wallet_id, _asset.get("id"))
                     _address = str((_address_result or {}).get("address", "") or "").strip()
                     if not is_bitcoin_mainnet_address(_address):
@@ -2672,27 +2686,38 @@ class H(BaseHTTPRequestHandler):
                 except FystackConfigurationError:
                     return self._json(503, {"error":"Fystack Production credentials are not configured."})
                 except FystackAPIError as _provider_error:
+                    _provider_http_status = int(getattr(_provider_error, "status", 503))
+                    _provider_code = getattr(_provider_error, "provider_code", None)
+                    _diagnostic_code = "provider_" + re.sub(r"[^a-z0-9_]+", "_", _stage.lower()) + "_http_" + str(_provider_http_status)
+                    if _provider_code is not None:
+                        _diagnostic_code += "_code_" + str(int(_provider_code))
+                    print("[fystack-provision] stage=" + _stage + " http_status=" + str(_provider_http_status) + " provider_code=" + str(_provider_code or "none"))
                     if _provision_id and _db:
                         try:
-                            if 400 <= int(getattr(_provider_error, "status", 503)) < 500 and not _provider_wallet_id:
+                            if 400 <= _provider_http_status < 500 and not _provider_wallet_id:
                                 _db.execute(
-                                    "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code='provider_request_rejected',updated_at=? WHERE id=?",
-                                    (now_iso(),_provision_id),
+                                    "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code=?,updated_at=? WHERE id=?",
+                                    (_diagnostic_code,now_iso(),_provision_id),
                                 )
                             else:
                                 _db.execute(
-                                    "UPDATE fystack_wallet_provisioning SET last_error_code='provider_request_pending',updated_at=? WHERE id=?",
-                                    (now_iso(),_provision_id),
+                                    "UPDATE fystack_wallet_provisioning SET last_error_code=?,updated_at=? WHERE id=?",
+                                    (_diagnostic_code,now_iso(),_provision_id),
                                 )
                             _db.commit()
                         except Exception:
                             pass
-                    return self._json(503, {"error":"Fystack Production wallet or Bitcoin address service is temporarily unavailable. Existing provider wallet requests are retained for reconciliation."})
-                except Exception:
+                    _provider_detail = "Fystack failed during " + _stage.replace("_", " ") + " (HTTP " + str(_provider_http_status)
+                    if _provider_code is not None:
+                        _provider_detail += ", provider code " + str(int(_provider_code))
+                    _provider_detail += "). Existing wallet records were retained; no duplicate wallet was requested."
+                    return self._json(502, {"error":_provider_detail,"stage":_stage,"provider_http_status":_provider_http_status,"provider_code":_provider_code})
+                except Exception as _provision_error:
                     if _db:
                         try: _db.rollback()
                         except Exception: pass
-                    return self._json(503, {"error":"Customer Hyper wallet provisioning could not be completed. No duplicate wallet will be requested on retry."})
+                    print("[fystack-provision] stage=" + _stage + " internal_error=" + type(_provision_error).__name__)
+                    return self._json(503, {"error":"Customer Hyper wallet provisioning failed during " + _stage.replace("_", " ") + ". No provider response or customer data was exposed; the saved provisioning record was retained."})
                 finally:
                     if _db:
                         try: _db.close()
