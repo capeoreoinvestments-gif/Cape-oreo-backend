@@ -6,6 +6,7 @@ os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/tes
 import app as backend
 
 WALLET_ID = "12345678-1234-1234-1234-123456789012"
+TREASURY_WALLET_ID = "62345678-1234-1234-1234-123456789012"
 ASSET_ID = "32345678-1234-1234-1234-123456789012"
 NETWORK_ID = "22345678-1234-1234-1234-123456789012"
 PROVIDER_WITHDRAWAL_ID = "42345678-1234-1234-1234-123456789012"
@@ -67,6 +68,8 @@ class ApprovalDB:
         if "SELECT id FROM users WHERE id=? FOR UPDATE" in compact:
             return Cursor({"id": self.row["user_id"]})
         if compact.startswith("UPDATE bitcoin_withdrawal_requests"):
+            if "provider_execution_wallet_id=?" in compact:
+                self.row["provider_execution_wallet_id"] = params[0]
             if "provider_withdrawal_id=?" in compact:
                 self.row["provider_withdrawal_id"] = params[0]
                 self.row["provider_status"] = params[1]
@@ -147,6 +150,21 @@ class Provider:
             "status": "PENDING_APPROVAL",
         }
 
+    def list_workspace_wallets(self, limit=100, offset=0):
+        self.calls.append(("wallet_inventory", limit, offset))
+        if offset == 0:
+            return [{
+                "id": TREASURY_WALLET_ID,
+                "wallet_type": "mpc",
+                "wallet_purpose": "general",
+                "enabled": True,
+            }]
+        return []
+
+    def add_asset_to_wallet(self, wallet_id, asset_id):
+        self.calls.append(("attach_asset", wallet_id, asset_id))
+        return {"wallet_id": wallet_id, "asset_id": asset_id}
+
     def get_withdrawal_status(self, wallet_id, withdrawal_id):
         self.calls.append(("status", wallet_id, withdrawal_id))
         return {
@@ -202,24 +220,29 @@ class BitcoinWithdrawalOwnerRouteTests(unittest.TestCase):
             "request_fingerprint": row["request_fingerprint"],
         }
 
-    def test_owner_approval_is_fingerprint_bound_and_submits_one_idempotent_fystack_request(self):
+    def test_owner_approval_submits_from_mpc_treasury_and_persists_execution_wallet(self):
         row = make_row()
         db = ApprovalDB(row)
+        treasury_db = ApprovalDB(row)
         provider_db = ApprovalDB(row)
         provider = Provider("PENDING_APPROVAL")
         request = Request("/api/owner/fystack/bitcoin-withdrawals/approve", self.body_for(row))
         with patch.object(backend.H, "_request_guard", return_value=None):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_WITHDRAWALS", True):
-                with patch.object(backend, "get_db", side_effect=[db, provider_db]):
+                with patch.object(backend, "get_db", side_effect=[db, treasury_db, provider_db]):
                     with patch.object(backend, "FystackClient", return_value=provider):
                         result = backend.H._route(request, "POST")
         self.assertEqual(result[0], 202)
         self.assertEqual(result[1]["status"], "provider_pending_approval")
         self.assertEqual(result[1]["provider_withdrawal_id"], PROVIDER_WITHDRAWAL_ID)
-        self.assertEqual(provider.calls[0], (
-            "submit", WALLET_ID, ASSET_ID, 12_500_000, DESTINATION,
+        self.assertEqual(result[1]["provider_execution_wallet_id"], TREASURY_WALLET_ID)
+        self.assertEqual(provider.calls[0], ("wallet_inventory", 100, 0))
+        self.assertEqual(provider.calls[1], ("attach_asset", TREASURY_WALLET_ID, ASSET_ID))
+        self.assertEqual(provider.calls[2], (
+            "submit", TREASURY_WALLET_ID, ASSET_ID, 12_500_000, DESTINATION,
             row["provider_idempotency_key"],
         ))
+        self.assertEqual(treasury_db.row["provider_execution_wallet_id"], TREASURY_WALLET_ID)
         self.assertEqual(provider_db.row["provider_withdrawal_id"], PROVIDER_WITHDRAWAL_ID)
 
     def test_owner_approval_rejects_changed_fingerprint(self):
