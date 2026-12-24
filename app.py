@@ -1263,7 +1263,8 @@ class H(BaseHTTPRequestHandler):
             db = None
             settlement = None
             settlement_active = (
-                ENABLE_FYSTACK_BTC_DEPOSITS
+                ENABLE_DEPOSITS
+                and ENABLE_FYSTACK_BTC_DEPOSITS
                 and ENABLE_FYSTACK_BTC_SETTLEMENT
             )
             if settlement_active and body.get("event") == "deposit.confirmed":
@@ -1448,7 +1449,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/webhooks/fystack" and method == "POST":
                 return self._fystack_webhook(body)
             if path == "/api/bitcoin/withdrawals" and method == "POST":
-                if not ENABLE_FYSTACK_BTC_WITHDRAWALS:
+                if not (ENABLE_WITHDRAWALS and ENABLE_FYSTACK_BTC_WITHDRAWALS):
                     return self._json(503, {"error": "Bitcoin withdrawals are not active."})
                 _email = self._auth_email()
                 if not _email:
@@ -1611,7 +1612,7 @@ class H(BaseHTTPRequestHandler):
                     return self._json(503, {"error": "Bitcoin withdrawal history is unavailable"})
 
             if path in ("/api/bitcoin/balance", "/api/bitcoin/ledger") and method == "GET":
-                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
+                if not (ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
                     return self._json(503, {"error": "Bitcoin settlement and balance reporting are not active."})
                 _email = self._auth_email()
                 if not _email:
@@ -1785,7 +1786,7 @@ class H(BaseHTTPRequestHandler):
                     return self._json(503, {"error": "Bitcoin wallet status is temporarily unavailable."})
 
             if path == "/api/bitcoin/deposit-address" and method == "GET":
-                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
+                if not (ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
                     return self._json(503, {"error": "Bitcoin deposits are not active. Do not send funds to a previously saved address."})
                 _email = self._auth_email()
                 if not _email:
@@ -3305,9 +3306,9 @@ class H(BaseHTTPRequestHandler):
             # Health
             if path == "/api/capabilities" and method == "GET":
                 return self._json(200, {"ok": True, "deposits_enabled": ENABLE_DEPOSITS,
-                    "bitcoin_deposits_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
-                    "bitcoin_settlement_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
-                    "bitcoin_withdrawals_enabled": ENABLE_FYSTACK_BTC_WITHDRAWALS,
+                    "bitcoin_deposits_enabled": ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
+                    "bitcoin_settlement_enabled": ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
+                    "bitcoin_withdrawals_enabled": ENABLE_WITHDRAWALS and ENABLE_FYSTACK_BTC_WITHDRAWALS,
                     "withdrawals_enabled": ENABLE_WITHDRAWALS,
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
                     "payout_records": "manual_owner_attestation_only"})
