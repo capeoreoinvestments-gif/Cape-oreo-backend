@@ -2355,7 +2355,7 @@ class H(BaseHTTPRequestHandler):
                     _btc_networks = [
                         n for n in _networks if isinstance(n, dict)
                         and str(n.get("internal_code", "")).upper() == "BTC_MAINNET"
-                        and n.get("is_testnet") is False
+                        and (n.get("is_testnet") is False or "is_testnet" not in n)
                         and n.get("disabled") is False
                         and n.get("is_rpc_active") is True
                         and n.get("rpc_health_status") == "healthy"
@@ -2484,7 +2484,7 @@ class H(BaseHTTPRequestHandler):
                         n for n in _networks
                         if isinstance(n, dict)
                         and str(n.get("internal_code", "")).upper() == "BTC_MAINNET"
-                        and n.get("is_testnet") is False
+                        and (n.get("is_testnet") is False or "is_testnet" not in n)
                     ]
                     _safe_networks = [{
                         "id": n.get("id"),
