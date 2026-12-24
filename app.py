@@ -2601,12 +2601,25 @@ class H(BaseHTTPRequestHandler):
                     if _creation_status != "success":
                         return self._json(202, {"ok": True, "status": "creating", "message": "Fystack is finishing the customer Hyper wallet. Refresh shortly."})
 
-                    _stage = "btc_deposit_address"
-                    _address_result = _client.get_btc_deposit_address(_provider_wallet_id, _asset.get("id"))
-                    _address = str((_address_result or {}).get("address", "") or "").strip()
+                    # Fystack requires the asset to be attached to the wallet
+                    # before that wallet can hold or receive it. PUT is idempotent:
+                    # an already-attached BTC asset returns its existing record.
+                    _stage = "btc_asset_attach"
+                    _wallet_asset = _client.add_asset_to_wallet(_provider_wallet_id, _asset.get("id"))
+                    _address = str(
+                        (_wallet_asset or {}).get("deposit_address")
+                        or (_wallet_asset or {}).get("address")
+                        or ""
+                    ).strip()
+                    if not _address:
+                        _stage = "btc_deposit_address"
+                        _address_result = _client.get_btc_deposit_address(_provider_wallet_id, _asset.get("id"))
+                        _address = str((_address_result or {}).get("address", "") or "").strip()
+                    _stage = "btc_address_validation"
                     if not is_bitcoin_mainnet_address(_address):
-                        return self._json(502, {"error": "Fystack did not return a valid Bitcoin Mainnet deposit address. The wallet remains safely unbound."})
+                        return self._json(502, {"error": "Fystack did not return a valid Bitcoin Mainnet deposit address after attaching the BTC asset. The customer wallet remains unbound."})
 
+                    _stage = "persist_btc_deposit_address"
                     _db.execute("BEGIN")
                     _current_user = _db.execute(
                         "SELECT id FROM users WHERE id=? AND email_verified=1 AND status='Success'",
@@ -2715,8 +2728,9 @@ class H(BaseHTTPRequestHandler):
                     if _db:
                         try: _db.rollback()
                         except Exception: pass
-                    print("[fystack-provision] stage=" + _stage + " internal_error=" + type(_provision_error).__name__)
-                    return self._json(503, {"error":"Customer Hyper wallet provisioning failed during " + _stage.replace("_", " ") + ". No provider response or customer data was exposed; the saved provisioning record was retained."})
+                    _error_type = type(_provision_error).__name__
+                    print("[fystack-provision] stage=" + _stage + " internal_error=" + _error_type)
+                    return self._json(503, {"error":"Customer Hyper wallet provisioning failed during " + _stage.replace("_", " ") + " (" + _error_type + "). The saved provisioning record was retained; no duplicate wallet was requested.","stage":_stage,"error_type":_error_type})
                 finally:
                     if _db:
                         try: _db.close()
