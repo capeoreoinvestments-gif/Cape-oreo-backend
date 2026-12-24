@@ -1792,34 +1792,98 @@ class H(BaseHTTPRequestHandler):
                     return self._json(401, {"error": "Login required"})
                 if not _email_is_verified(_email):
                     return self._json(403, {"error": "Verify your email before viewing a Bitcoin deposit address."})
-                _db = get_db()
+                _db = None
                 try:
+                    _db = get_db()
                     _row = _db.execute(
-                        """SELECT a.address, a.network_code, a.provider_asset_id,
-                                  a.provider_network_id, b.provider_wallet_id
+                        """SELECT a.id AS address_id, a.wallet_binding_id, a.user_id, a.address,
+                                  a.network_code, a.provider_asset_id, a.provider_network_id,
+                                  b.provider_wallet_id, b.workspace_id
                            FROM bitcoin_deposit_addresses a
-                           JOIN fystack_wallet_bindings b ON b.id=a.wallet_binding_id
+                           JOIN fystack_wallet_bindings b
+                             ON b.id=a.wallet_binding_id AND b.user_id=a.user_id
                            JOIN users u ON u.id=a.user_id
                            WHERE LOWER(u.email)=? AND a.status='active'
+                             AND a.network_code='BTC_MAINNET'
                              AND b.ownership_status='verified'
                            ORDER BY a.created_at DESC LIMIT 1""",
                         (_email.lower(),),
                     ).fetchone()
-                    _db.close()
+                    _db.close(); _db = None
                 except Exception:
-                    _db.close()
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
                     return self._json(503, {"error": "Bitcoin deposit address is not available"})
+
                 if not _row:
                     return self._json(404, {"error": "A verified Bitcoin deposit address has not been assigned to this account."})
-                return self._json(200, {
-                    "ok": True,
-                    "asset": "BTC",
-                    "network": "BTC_MAINNET",
-                    "address": _row["address"],
-                    "provider_asset_id": _row["provider_asset_id"],
-                    "provider_network_id": _row["provider_network_id"],
-                    "message": "Send only Bitcoin on Bitcoin Mainnet to this address.",
-                })
+
+                # Do not return the cached address as the source of truth. Every
+                # dashboard address-tab request is served from the authenticated
+                # Fystack Production wallet endpoint with no browser-side provider key.
+                try:
+                    _fresh = FystackClient().get_btc_deposit_address(
+                        str(_row["provider_wallet_id"]),
+                        str(_row["provider_asset_id"]),
+                    )
+                    _fresh_address = str(
+                        (_fresh or {}).get("address")
+                        or (_fresh or {}).get("deposit_address")
+                        or ""
+                    ).strip()
+                    if not is_bitcoin_mainnet_address(_fresh_address):
+                        return self._json(502, {"error": "Fystack did not return a valid Bitcoin Mainnet address. The saved address was not displayed as current."})
+
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _updated = _db.execute(
+                        """UPDATE bitcoin_deposit_addresses
+                           SET address=?
+                           WHERE id=? AND wallet_binding_id=? AND user_id=?
+                             AND status='active' AND network_code='BTC_MAINNET'""",
+                        (
+                            _fresh_address,
+                            _row["address_id"],
+                            _row["wallet_binding_id"],
+                            _row["user_id"],
+                        ),
+                    )
+                    if _updated.rowcount != 1:
+                        _db.rollback(); _db.close(); _db = None
+                        return self._json(409, {"error": "The Bitcoin wallet assignment changed while refreshing. Reopen the address tab."})
+                    _db.commit(); _db.close(); _db = None
+                    _refreshed_at = now_iso()
+                    return self._json(200, {
+                        "ok": True,
+                        "asset": "BTC",
+                        "network": "BTC_MAINNET",
+                        "address": _fresh_address,
+                        "provider_asset_id": _row["provider_asset_id"],
+                        "provider_network_id": _row["provider_network_id"],
+                        "source": "fystack_production",
+                        "refreshed_at": _refreshed_at,
+                        "message": "Bitcoin Mainnet address refreshed directly from Fystack.",
+                    })
+                except FystackConfigurationError:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Fystack Production credentials are not configured."})
+                except FystackAPIError as _provider_error:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(
+                        int(getattr(_provider_error, "status", 503)),
+                        {"error": "Fystack could not refresh the Bitcoin address. Reopen the tab to retry; the previous address has not been presented as current."},
+                    )
+                except Exception:
+                    if _db:
+                        try:
+                            _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Live Bitcoin address refresh failed. Please retry."})
             # Root - friendly status for visiting backend URL directly (API-only, no homepage)
             if path == "/" and method == "GET":
                 return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})
@@ -2549,8 +2613,9 @@ class H(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "Enter the customer's account email."})
                 _db = get_db()
                 try:
+                    _db.execute("BEGIN")
                     _user = _db.execute(
-                        "SELECT id,email,referral_code,status,email_verified FROM users WHERE LOWER(email)=?",
+                        "SELECT id,email,referral_code,status,email_verified FROM users WHERE LOWER(email)=? FOR UPDATE",
                         (_email,),
                     ).fetchone()
                     if not _user:
@@ -2572,6 +2637,11 @@ class H(BaseHTTPRequestHandler):
                                     (_code,now_iso(),_user["id"]),
                                 )
                                 _db.commit()
+                                _user = _db.execute(
+                                    "SELECT id,email,referral_code,status,email_verified FROM users WHERE id=?",
+                                    (_user["id"],),
+                                ).fetchone()
+                                _code = str(_user["referral_code"] or "").strip().upper()
                                 break
                         if not _code:
                             return self._json(503, {"error": "A unique customer referral code could not be issued. Retry the account lookup."})
@@ -2876,7 +2946,7 @@ class H(BaseHTTPRequestHandler):
                             wallet_type,wallet_purpose,ownership_status,ownership_verified_at,
                             ownership_verified_by,ownership_verification_reference,created_at,updated_at)
                            VALUES (?,?,?,?,NULL,'standard','user','verified',?,'owner',?,?,?)""",
-                        (_binding_id,_user_id,_workspace,_now,_proof,_now,_now),
+                        (_binding_id,_user_id,_workspace,_provider_wallet_id,_now,_proof,_now,_now),
                     )
                     _stage = "persist_deposit_address_insert"
                     _db.execute(
