@@ -1,0 +1,65 @@
+import base64
+import hashlib
+import hmac
+import os
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+from fystack_client import FystackClient, FystackConfigurationError, compute_signature
+
+
+class FystackClientTests(unittest.TestCase):
+    def test_signature_matches_documented_hex_then_base64_format(self):
+        secret = "test-secret"
+        canonical = "method=GET&path=/api/v1/wallets&timestamp=1700000000&body="
+        expected_hex = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+        expected = base64.b64encode(expected_hex.encode("ascii")).decode("ascii")
+        self.assertEqual(compute_signature(secret, "get", "/api/v1/wallets", "1700000000"), expected)
+
+    def test_signature_includes_exact_serialized_body(self):
+        first = compute_signature("secret", "POST", "/api/v1/wallets", "1", '{"name":"Cape Oreo"}')
+        second = compute_signature("secret", "POST", "/api/v1/wallets", "1", '{"name": "Cape Oreo"}')
+        self.assertNotEqual(first, second)
+
+    def test_client_refuses_missing_production_credentials(self):
+        keys = ("FYSTACK_API_KEY", "FYSTACK_API_SECRET", "FYSTACK_WORKSPACE_ID")
+        previous = {key: os.environ.pop(key, None) for key in keys}
+        try:
+            with self.assertRaises(FystackConfigurationError):
+                FystackClient()
+        finally:
+            for key, value in previous.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_user_hyper_wallet_uses_documented_standard_api_enum(self):
+        client = FystackClient("key", "secret", "workspace")
+        with patch.object(client, "request", return_value={"success": True}) as request:
+            client.create_user_wallet("Cape Oreo customer")
+        request.assert_called_once_with("POST", "/wallets", {
+            "name": "Cape Oreo customer",
+            "wallet_type": "standard",
+            "wallet_purpose": "user",
+        })
+
+    def test_btc_deposit_address_uses_btc_address_type(self):
+        client = FystackClient("key", "secret", "workspace")
+        with patch.object(client, "request", return_value={"success": True}) as request:
+            client.get_btc_deposit_address("wallet-123", "btc-asset-id")
+        request.assert_called_once_with(
+            "GET", "/wallets/wallet-123/deposit-address?address_type=btc&asset_id=btc-asset-id"
+        )
+
+    def test_workspace_wallet_inventory_is_read_only(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with patch.object(client, "request", return_value={"success": True}) as request:
+            client.list_workspace_wallets(limit=50, offset=100)
+        request.assert_called_once_with(
+            "GET", "/workspaces/workspace-id/wallets?limit=50&offset=100"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
