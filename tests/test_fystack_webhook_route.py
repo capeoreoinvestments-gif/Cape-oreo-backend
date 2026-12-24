@@ -203,6 +203,7 @@ class FystackWebhookRouteTests(unittest.TestCase):
         self.assertEqual(response[0], 200)
         self.assertTrue(response[1]["btc_settlement"]["settled"])
         self.assertEqual(response[1]["btc_settlement"]["amount_sats"], 12_500_000)
+        self.assertEqual(ledger.insert_params[5], "deposit:btc-event-1")
         self.assertEqual(ledger.insert_params[9], 12_500_000)
         self.assertEqual(ledger.commits, 1)
         self.assertTrue(inbox.closed)
@@ -258,6 +259,33 @@ class FystackWebhookRouteTests(unittest.TestCase):
         self.assertEqual(second[0], 200)
         self.assertTrue(second[1]["duplicate"])
         self.assertEqual(len(db.rows), 1)
+
+    def test_pending_and_confirmed_lifecycle_events_share_one_ledger_key_but_two_inbox_entries(self):
+        inbox = InboxDB()
+        pending = self._btc_confirmed_payload()
+        pending["event"] = "deposit.pending"
+        pending["payload"]["status"] = "pending"
+        pending["payload"].pop("tx_hash", None)
+        pending["payload"].pop("block_number", None)
+        confirmed = self._btc_confirmed_payload()
+
+        first_pending = self.send(inbox, payload=pending)
+        first_confirmed = self.send(inbox, payload=confirmed)
+        repeated_pending = self.send(inbox, payload=pending)
+        repeated_confirmed = self.send(inbox, payload=confirmed)
+
+        self.assertEqual(first_pending[0], 200)
+        self.assertEqual(first_confirmed[0], 200)
+        self.assertFalse(first_pending[1]["duplicate"])
+        self.assertFalse(first_confirmed[1]["duplicate"])
+        self.assertTrue(repeated_pending[1]["duplicate"])
+        self.assertTrue(repeated_confirmed[1]["duplicate"])
+        self.assertEqual(len(inbox.rows), 2)
+        keys = {key[1] for key in inbox.rows}
+        self.assertEqual(keys, {
+            "deposit:btc-event-1:deposit.pending",
+            "deposit:btc-event-1:deposit.confirmed",
+        })
 
     def test_invalid_signature_does_not_open_database(self):
         with patch.dict(os.environ, {
