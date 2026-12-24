@@ -4551,7 +4551,20 @@ class H(BaseHTTPRequestHandler):
         status = "Success"
         db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
         if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
-        uid = "u-" + secrets.token_hex(8); code = "CAPE-" + secrets.token_hex(4).upper()
+        uid = "u-" + secrets.token_hex(8)
+        code = ""
+        for _attempt in range(5):
+            _candidate_code = "CAPE-" + secrets.token_hex(8).upper()
+            _code_exists = db.execute(
+                "SELECT id FROM users WHERE UPPER(referral_code)=?",
+                (_candidate_code,),
+            ).fetchone()
+            if not _code_exists:
+                code = _candidate_code
+                break
+        if not code:
+            db.close()
+            return self._json(503, {"error": "A unique referral code could not be issued. Please retry registration."})
         db.execute("INSERT INTO users (id,email,name,password_hash,plan,referral_code,referred_by,status,terms_accepted,age_confirmed,jurisdiction,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                    (uid, email, name, hash_password(pw), plan, code, ref_by, status, 1, 1, str(body.get("jurisdiction","")), now_iso()))
         db.commit(); db.close()
