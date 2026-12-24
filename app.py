@@ -1671,14 +1671,29 @@ class H(BaseHTTPRequestHandler):
                             (_user_id,),
                         ).fetchone()
                         _balance = int(_row["balance_sats"] or 0)
+                        _reserved_row = _db.execute(
+                            """SELECT COALESCE(SUM(amount_sats),0) AS reserved_sats
+                               FROM bitcoin_withdrawal_requests
+                               WHERE user_id=? AND status IN (
+                                 'pending_approval','owner_approved','submitting','provider_pending_approval',
+                                 'queued','funding_gas','processing','executed'
+                               )""",
+                            (_user_id,),
+                        ).fetchone()
+                        _reserved = int(_reserved_row["reserved_sats"] or 0)
+                        _available = max(0, _balance - _reserved)
                         _db.close()
                         _btc = format(Decimal(_balance) / Decimal(100_000_000), ".8f")
+                        _available_btc = format(Decimal(_available) / Decimal(100_000_000), ".8f")
                         return self._json(200, {
                             "ok": True,
                             "asset": "BTC",
                             "network": "BTC_MAINNET",
                             "balance_sats": _balance,
+                            "reserved_sats": _reserved,
+                            "available_sats": _available,
                             "balance_btc": _btc,
+                            "available_btc": _available_btc,
                             "unit": "satoshi",
                         })
                     try:

@@ -154,7 +154,9 @@ class FystackWalletBindingRouteTests(unittest.TestCase):
             def fetchone(self):
                 if self.calls == 1:
                     return {"id": "internal-user-1"}
-                return {"balance_sats": 12_500_000}
+                if self.calls == 2:
+                    return {"balance_sats": 12_500_000}
+                return {"reserved_sats": 0}
             def close(self):
                 self.closed = True
         db = BalanceDB()
@@ -168,7 +170,10 @@ class FystackWalletBindingRouteTests(unittest.TestCase):
                             result = backend.H._route(request, "GET")
         self.assertEqual(result[0], 200)
         self.assertEqual(result[1]["balance_sats"], 12_500_000)
+        self.assertEqual(result[1]["reserved_sats"], 0)
+        self.assertEqual(result[1]["available_sats"], 12_500_000)
         self.assertEqual(result[1]["balance_btc"], "0.12500000")
+        self.assertEqual(result[1]["available_btc"], "0.12500000")
         self.assertEqual(result[1]["asset"], "BTC")
         self.assertTrue(db.closed)
 
