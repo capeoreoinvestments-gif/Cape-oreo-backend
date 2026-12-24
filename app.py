@@ -514,6 +514,7 @@ def init_db():
         "202612240002_fystack_customer_wallet_provisioning.sql",
         "202612240003_active_customer_referral_codes.sql",
         "202612240004_fystack_address_persistence_compat.sql",
+        "202612240005_btc_withdrawal_treasury_wallet.sql",
     ):
         _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
         if os.path.isfile(_fystack_migration):
@@ -1929,7 +1930,8 @@ class H(BaseHTTPRequestHandler):
                         """SELECT id,user_id,wallet_binding_id,provider_wallet_id,provider_asset_id,
                                   provider_network_id,amount_sats,destination_address,status,
                                   request_fingerprint,provider_withdrawal_id,provider_status,
-                                  owner_approved_at,tx_hash,created_at,updated_at
+                                  owner_approved_at,tx_hash,created_at,updated_at,
+                                  provider_execution_wallet_id
                            FROM bitcoin_withdrawal_requests
                            ORDER BY created_at DESC LIMIT ? OFFSET ?""",
                         (_limit, _offset),
@@ -1943,6 +1945,7 @@ class H(BaseHTTPRequestHandler):
                             "customer_id": row["user_id"],
                             "wallet_binding_id": row["wallet_binding_id"],
                             "provider_wallet_id": row["provider_wallet_id"],
+                            "provider_execution_wallet_id": row["provider_execution_wallet_id"],
                             "provider_asset_id": row["provider_asset_id"],
                             "provider_network_id": row["provider_network_id"],
                             "amount_sats": int(row["amount_sats"]),
@@ -2037,8 +2040,52 @@ class H(BaseHTTPRequestHandler):
                 # Reusing the persisted idempotency key makes retries safe after timeouts.
                 try:
                     _client = FystackClient()
+                    _execution_wallet_id = str(_row_data.get("provider_execution_wallet_id") or "").strip()
+                    if not _execution_wallet_id:
+                        # Customer Hyper wallets are swept into the MPC treasury.
+                        # Resolve the existing MPC/general wallet from the live
+                        # Fystack inventory; never create or replace a treasury wallet.
+                        _configured_treasury_id = os.environ.get("FYSTACK_BTC_TREASURY_WALLET_ID", "").strip()
+                        _treasury_matches = []
+                        for _offset in range(0, 5000, 100):
+                            _wallet_page = _client.list_workspace_wallets(limit=100, offset=_offset)
+                            _treasury_matches.extend([
+                                _wallet for _wallet in _wallet_page
+                                if isinstance(_wallet, dict)
+                                and str(_wallet.get("wallet_type", "")).lower() == "mpc"
+                                and str(_wallet.get("wallet_purpose", "")).lower() == "general"
+                                and _wallet.get("enabled", True) is not False
+                            ])
+                            if len(_wallet_page) < 100:
+                                break
+                        if _configured_treasury_id:
+                            _treasury_matches = [
+                                _wallet for _wallet in _treasury_matches
+                                if str(_wallet.get("id") or "") == _configured_treasury_id
+                            ]
+                        if len(_treasury_matches) != 1:
+                            raise FystackAPIError(
+                                409,
+                                "Fystack inventory must identify exactly one active MPC/general treasury wallet for BTC withdrawal execution.",
+                            )
+                        _execution_wallet_id = str(_treasury_matches[0].get("id") or "").strip()
+                        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _execution_wallet_id):
+                            raise FystackAPIError(502, "Fystack treasury inventory returned an invalid MPC wallet ID.")
+                        _db = get_db()
+                        _db.execute(
+                            """UPDATE bitcoin_withdrawal_requests
+                               SET provider_execution_wallet_id=?,updated_at=?
+                               WHERE id=? AND (provider_execution_wallet_id IS NULL OR provider_execution_wallet_id=?)""",
+                            (_execution_wallet_id, now_iso(), _request_id, _execution_wallet_id),
+                        )
+                        _db.commit(); _db.close(); _db = None
+                        _row_data["provider_execution_wallet_id"] = _execution_wallet_id
+
+                    # Attach/restore the exact whitelisted BTC asset on the MPC
+                    # treasury before submitting the payout. This operation is idempotent.
+                    _client.add_asset_to_wallet(_execution_wallet_id, _row_data["provider_asset_id"])
                     _provider = _client.request_btc_withdrawal(
-                        _row_data["provider_wallet_id"],
+                        _execution_wallet_id,
                         _row_data["provider_asset_id"],
                         int(_row_data["amount_sats"]),
                         _row_data["destination_address"],
@@ -2047,8 +2094,8 @@ class H(BaseHTTPRequestHandler):
                     _provider_id = str((_provider or {}).get("id") or "").strip()
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _provider_id):
                         raise FystackAPIError(502, "Fystack withdrawal response did not include a valid request ID.")
-                    if str((_provider or {}).get("wallet_id") or _row_data["provider_wallet_id"]) != str(_row_data["provider_wallet_id"]):
-                        raise FystackAPIError(502, "Fystack withdrawal wallet did not match the approved wallet.")
+                    if str((_provider or {}).get("wallet_id") or _execution_wallet_id) != _execution_wallet_id:
+                        raise FystackAPIError(502, "Fystack withdrawal wallet did not match the MPC treasury wallet.")
                     if str((_provider or {}).get("asset_id") or _row_data["provider_asset_id"]) != str(_row_data["provider_asset_id"]):
                         raise FystackAPIError(502, "Fystack withdrawal asset did not match the approved BTC asset.")
                     if str((_provider or {}).get("recipient_address") or _row_data["destination_address"]) != str(_row_data["destination_address"]):
@@ -2060,15 +2107,17 @@ class H(BaseHTTPRequestHandler):
                     _db = get_db()
                     _db.execute(
                         """UPDATE bitcoin_withdrawal_requests
-                           SET provider_withdrawal_id=?,provider_status=?,status=?,
-                               last_error_code=NULL,updated_at=? WHERE id=?""",
-                        (_provider_id, _provider_status, _local_status, now_iso(), _request_id),
+                           SET provider_execution_wallet_id=?,provider_withdrawal_id=?,
+                               provider_status=?,status=?,last_error_code=NULL,updated_at=? WHERE id=?""",
+                        (_execution_wallet_id, _provider_id, _provider_status, _local_status, now_iso(), _request_id),
                     )
                     _db.commit(); _db.close(); _db = None
                     return self._json(202, {
                         "ok": True,
                         "request_id": _request_id,
                         "provider_withdrawal_id": _provider_id,
+                        "provider_execution_wallet_id": _execution_wallet_id,
+                        "execution_wallet_role": "mpc_treasury",
                         "status": _local_status,
                         "provider_status": _provider_status,
                         "broadcasted": _provider_status in ("EXECUTED", "SUCCESS"),
@@ -2137,13 +2186,14 @@ class H(BaseHTTPRequestHandler):
                         return self._json(409, {"error": "The local withdrawal must be owner-approved before linking a provider request"})
                     if _row["provider_withdrawal_id"] and _row["provider_withdrawal_id"] != _provider_id:
                         return self._json(409, {"error": "A different Fystack withdrawal is already linked to this request"})
+                    _execution_wallet_id = str(_row["provider_execution_wallet_id"] or _row["provider_wallet_id"])
                     _provider = FystackClient().get_withdrawal_status(
-                        _row["provider_wallet_id"], _provider_id
+                        _execution_wallet_id, _provider_id
                     )
                     if str((_provider or {}).get("id", "")) != _provider_id:
                         return self._json(409, {"error": "Fystack withdrawal ID does not match provider status response"})
-                    if str((_provider or {}).get("wallet_id", "")) != str(_row["provider_wallet_id"]):
-                        return self._json(409, {"error": "Fystack withdrawal belongs to a different provider wallet"})
+                    if str((_provider or {}).get("wallet_id", "")) != _execution_wallet_id:
+                        return self._json(409, {"error": "Fystack withdrawal belongs to a different execution wallet"})
                     if str((_provider or {}).get("asset_id", "")) != str(_row["provider_asset_id"]):
                         return self._json(409, {"error": "Fystack withdrawal asset does not match the approved BTC asset"})
                     if str((_provider or {}).get("recipient_address", "")) != str(_row["destination_address"]):
@@ -2158,9 +2208,9 @@ class H(BaseHTTPRequestHandler):
                     _now = now_iso()
                     _db.execute(
                         """UPDATE bitcoin_withdrawal_requests
-                           SET provider_withdrawal_id=?,provider_status=?,status=?,updated_at=?
+                           SET provider_execution_wallet_id=?,provider_withdrawal_id=?,provider_status=?,status=?,updated_at=?
                            WHERE id=?""",
-                        (_provider_id, _provider_status, _local_status, _now, _request_id),
+                        (_execution_wallet_id, _provider_id, _provider_status, _local_status, _now, _request_id),
                     )
                     _db.commit(); _db.close(); _db = None
                     return self._json(200, {
@@ -2211,13 +2261,14 @@ class H(BaseHTTPRequestHandler):
                     if not _row["provider_withdrawal_id"]:
                         return self._json(409, {"error": "A Fystack withdrawal must be linked before status reconciliation"})
                     _client = FystackClient()
+                    _execution_wallet_id = str(_row["provider_execution_wallet_id"] or _row["provider_wallet_id"])
                     _provider = _client.get_withdrawal_status(
-                        _row["provider_wallet_id"], _row["provider_withdrawal_id"]
+                        _execution_wallet_id, _row["provider_withdrawal_id"]
                     )
                     if str((_provider or {}).get("id", "")) != str(_row["provider_withdrawal_id"]):
                         return self._json(409, {"error": "Fystack withdrawal ID does not match local request"})
-                    if str((_provider or {}).get("wallet_id", "")) != str(_row["provider_wallet_id"]):
-                        return self._json(409, {"error": "Fystack withdrawal wallet does not match local request"})
+                    if str((_provider or {}).get("wallet_id", "")) != _execution_wallet_id:
+                        return self._json(409, {"error": "Fystack withdrawal execution wallet does not match local request"})
                     if str((_provider or {}).get("asset_id", "")) != str(_row["provider_asset_id"]):
                         return self._json(409, {"error": "Fystack withdrawal asset does not match local request"})
                     if str((_provider or {}).get("recipient_address", "")) != str(_row["destination_address"]):
@@ -2302,7 +2353,7 @@ class H(BaseHTTPRequestHandler):
                             continue
                         if (
                             _candidate_hash == _provider_tx_hash
-                            and str(_candidate.get("wallet_id", "")) == str(_row["provider_wallet_id"])
+                            and str(_candidate.get("wallet_id", "")) == _execution_wallet_id
                             and str(_candidate.get("asset_id", "")) == str(_row["provider_asset_id"])
                             and str(_candidate.get("network_id", "")) == str(_row["provider_network_id"])
                             and str(_candidate.get("to_address", "")) == str(_row["destination_address"])
