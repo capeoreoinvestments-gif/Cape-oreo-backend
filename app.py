@@ -36,7 +36,8 @@ from argon2 import PasswordHasher
 from fystack_client import FystackAPIError, FystackClient, FystackConfigurationError
 from fystack_webhooks import (
     FystackWebhookIdempotencyConflict, FystackWebhookPayloadError,
-    btc_amount_to_satoshis, settle_confirmed_btc_deposit,\n    settle_confirmed_multichain_deposit, store_verified_webhook, verify_fystack_webhook,
+    btc_amount_to_satoshis, settle_confirmed_btc_deposit,
+    settle_confirmed_multichain_deposit, store_verified_webhook, verify_fystack_webhook,
 )
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
