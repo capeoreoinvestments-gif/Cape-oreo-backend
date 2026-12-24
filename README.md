@@ -80,47 +80,44 @@ Deposit webhook deduplication uses the provider's `payload.idempotency_key`. Reu
 
 ### BTC withdrawal workflow
 
-The dedicated switch ENABLE_FYSTACK_BTC_WITHDRAWALS defaults to false.
+The dedicated ENABLE_FYSTACK_BTC_WITHDRAWALS switch gates customer request creation, history and owner submission. It is separate from the legacy general-purpose ENABLE_WITHDRAWALS flag.
 
-- POST /api/bitcoin/withdrawals creates a customer request only when that switch is enabled. It validates a checksummed Bitcoin Mainnet destination and an exact whole-satoshi amount, locks the customer account while calculating balance less all active withdrawal reservations, and inserts a pending_approval request.
-- GET /api/bitcoin/withdrawals shows only the authenticated customer's own withdrawal requests.
-- GET /api/owner/fystack/bitcoin-withdrawals?limit=100&offset=0 is the owner approval queue. It returns the immutable request fingerprint needed for approval.
-- POST /api/owner/fystack/bitcoin-withdrawals/approve records internal owner approval only after the fingerprint is re-computed and matches. It returns the stored UUID provider_idempotency_key. It does not submit a Fystack transaction or broadcast funds.
-- POST /api/owner/fystack/bitcoin-withdrawals/reject rejects a pending request only when the same immutable fingerprint is supplied; this releases the reservation.
-- POST /api/owner/fystack/bitcoin-withdrawals/record-provider verifies and links a provider withdrawal that has already been created through a separately authorized Fystack operation. It reads Fystack status and requires exact wallet, asset, amount and destination matches.
-- POST /api/owner/fystack/bitcoin-withdrawals/sync uses read-only Fystack status and workspace transaction APIs. A BTC debit is posted only after final provider SUCCESS, provider transaction confirmed, and a unique matching outgoing workspace transaction with the approved wallet, asset, network, amount, destination, hash and block height. Duplicate debits are read back and compared to every key field; conflicting rows fail closed.
+- GET /api/bitcoin/withdrawals returns only the authenticated customer's own requests.
+- GET /api/bitcoin/balance returns posted BTC, active withdrawal reservations and available BTC in satoshis and BTC units.
+- POST /api/bitcoin/withdrawals validates a checksummed Bitcoin Mainnet destination and exact whole-satoshi amount, locks the customer account, computes confirmed balance less active reservations, and writes a pending_approval request. It does not broadcast.
+- GET /api/owner/fystack/bitcoin-withdrawals?limit=100&offset=0 is the owner approval queue and returns the immutable request fingerprint.
+- POST /api/owner/fystack/bitcoin-withdrawals/approve re-computes and checks the immutable fingerprint, then submits one Fystack withdrawal request from the existing MPC/general treasury wallet using the stored UUID idempotency key. The provider request remains subject to Fystack workspace signer policy; owner approval does not override that policy or itself broadcast funds.
+- POST /api/owner/fystack/bitcoin-withdrawals/reject rejects a still-pending request only when the same fingerprint is supplied; this releases the reservation.
+- POST /api/owner/fystack/bitcoin-withdrawals/record-provider verifies and links an existing provider withdrawal by checking wallet, asset, amount and destination.
+- POST /api/owner/fystack/bitcoin-withdrawals/sync uses read-only provider status and workspace transaction evidence. A BTC debit is posted only after final provider success, a confirmed provider transaction and an exact outgoing transaction match for treasury wallet, asset, network, amount, destination and transaction hash. Duplicate debits are reconciled against every key field; conflicts fail closed.
 
-The API client contains a Fystack request-withdrawal method with a stable UUID X-Idempotency-Key, but the owner approval endpoint intentionally does not call it. A controlled provider-submission action must be independently connected and reviewed before customer withdrawals can be activated. Fystack's configured signer/approval policy remains mandatory; application owner approval never substitutes for provider signer approval.
+Customer balance reservations remain attached to the customer's Hyper wallet ledger. Provider execution uses the configured existing MPC/general treasury wallet after the Fystack sweep process. Fystack signer approval remains mandatory before broadcast.
 
-### Migration and activation gates
 
-The additive migrations 202612240001_fystack_bitcoin_wallets.sql, 202612240002_fystack_customer_wallet_provisioning.sql and 202612240003_active_customer_referral_codes.sql are applied automatically during backend startup. The third migration backfills missing customer referral codes, resolves duplicates and creates a case-insensitive unique index. Customer deposit, settlement and withdrawal switches remain OFF independently of schema provisioning.
+### Migration and feature configuration
 
-Production API authentication, Bitcoin Mainnet/RPC, webhook-key comparison, provider inventory and webhook inbox have been verified through the owner portal. The existing MPC/general wallet is retained as treasury and is not a customer deposit wallet. Customer Hyper wallets are provisioned individually through the owner endpoint after email verification and an explicit ownership evidence reference. No withdrawal is submitted automatically. Settlement and customer-facing BTC features remain disabled until treasury sweep configuration and operational reconciliation are complete.
+Backend startup applies additive migrations 202612240001_fystack_bitcoin_wallets.sql through 202612240006_fystack_multichain_deposits.sql. These cover verified wallet bindings, idempotent wallet provisioning, permanent referral codes, persisted BTC addresses, treasury execution-wallet mapping, multi-asset addresses and the exact-precision asset ledger.
 
-Keep `ENABLE_DEPOSITS=false` and `ENABLE_WITHDRAWALS=false`. Do not turn either flag on until Production authentication and webhook verification are confirmed, every customer wallet has a verified ownership link, Bitcoin deposit confirmations are reconciled idempotently to the ledger, withdrawal approvals are bound to immutable transaction details, and backup/restore and operational controls have been reviewed.
+The Fystack-specific switches control Hyper wallet address retrieval, confirmed deposit settlement and Bitcoin withdrawal requests independently of the legacy generic deposit and withdrawal handlers. ENABLE_DEPOSITS and ENABLE_WITHDRAWALS do not control Fystack Hyper receiving.
 
-### Separate Bitcoin ledger and withdrawals
+The existing MPC/general wallet remains the treasury and is never bound to a customer. Each customer receives one verified Hyper standard/user wallet. The configured Fystack sweep task consolidates customer wallet funds to the MPC treasury destination. Provider signer approval is required for outgoing Bitcoin broadcasts.
 
-Bitcoin amounts are stored as integer satoshis in `bitcoin_ledger_entries`. The existing `ledger_entries.amount` remains the USD investment ledger and is never used for BTC amounts.
 
-- `GET /api/bitcoin/balance` returns the authenticated customer's BTC satoshi and 8-decimal BTC balance.
-- `GET /api/bitcoin/ledger?limit=50&offset=0` returns the authenticated customer's BTC credits/debits.
-- `POST /api/bitcoin/withdrawals` reserves a positive whole-satoshi amount against available BTC balance and a checksummed Bitcoin Mainnet destination. The request remains pending owner review; the reservation prevents concurrent double-spending.
-- `GET /api/bitcoin/withdrawals` returns only the authenticated customer's own requests.
-- `GET /api/owner/fystack/bitcoin-withdrawals` lists the owner approval queue and immutable request fingerprints.
-- `POST /api/owner/fystack/bitcoin-withdrawals/approve` records an internal owner decision bound to the exact immutable fingerprint and returns the stable provider idempotency UUID. It does not submit a provider payout.
-- `POST /api/owner/fystack/bitcoin-withdrawals/reject` rejects only a still-pending request with the same fingerprint and releases its reservation.
-- `POST /api/owner/fystack/bitcoin-withdrawals/record-provider` links an already-created Fystack withdrawal only after a read-only provider status call confirms wallet, asset, amount and destination. This application path deliberately does not automatically create the provider withdrawal.
-- `POST /api/owner/fystack/bitcoin-withdrawals/sync` polls provider status and workspace transaction evidence. It posts a BTC ledger debit only after final Fystack `SUCCESS`, provider transaction `confirmed`, and an exact outgoing workspace transaction match for the approved wallet, asset, network, amount, destination and tx hash. Failed/cancelled provider statuses release the reservation without a debit.
+### Bitcoin and multi-asset customer ledgers
 
-Fystack's own authorized signers and approval policy remain mandatory. The internal owner-approval endpoint is not a substitute for Fystack signer approval. Automated provider withdrawal submission must be separately connected to a controlled operator action before customer withdrawals can be enabled.
+Bitcoin amounts are stored as integer satoshis in bitcoin_ledger_entries. The existing ledger_entries.amount remains the general account ledger and is never used for BTC amounts. Other supported Fystack assets are stored as integer base units in crypto_ledger_entries, with per-asset decimal precision.
 
-All money movement switches remain false in the Render blueprint:
-- `ENABLE_FYSTACK_BTC_DEPOSITS=false`
-- `ENABLE_FYSTACK_BTC_SETTLEMENT=false`
-- `ENABLE_FYSTACK_BTC_WITHDRAWALS=false`
-- `ENABLE_DEPOSITS=false`
-- `ENABLE_WITHDRAWALS=false`
+- GET /api/crypto/deposit-addresses authenticates the customer, looks up their verified Hyper wallet, queries Fystack Production for supported mainnets, attaches whitelisted assets idempotently and refreshes current provider addresses. Only networks reported healthy and assets reported whitelisted by Fystack are shown.
+- GET /api/bitcoin/balance returns posted BTC, reserved BTC and available BTC.
+- GET /api/bitcoin/ledger?limit=50&offset=0 returns the authenticated customer's BTC credits/debits.
+- GET /api/bitcoin/withdrawals returns only the authenticated customer's own requests and provider status.
+- POST /api/bitcoin/withdrawals reserves a positive whole-satoshi amount against available BTC and a checksummed Bitcoin Mainnet destination.
+- GET /api/owner/fystack/bitcoin-withdrawals lists the owner review queue and immutable request fingerprints.
+- POST /api/owner/fystack/bitcoin-withdrawals/approve checks the exact request fingerprint, then submits one Fystack request from the existing MPC/general treasury with the stored UUID idempotency key. Fystack signers must approve before broadcast.
+- POST /api/owner/fystack/bitcoin-withdrawals/reject rejects a still-pending request bound to the same fingerprint and releases its reservation.
+- POST /api/owner/fystack/bitcoin-withdrawals/sync posts a BTC debit only after final provider success, a confirmed provider transaction and exact treasury wallet, asset, network, amount, destination and transaction-hash matching.
 
-The additive wallet and provisioning migrations are applied automatically at startup. Authenticated provider inventory, Bitcoin Mainnet/RPC discovery, webhook-key matching and webhook-inbox access have been confirmed. Keep the existing MPC/general wallet as treasury and provision one Hyper/user wallet per verified customer. Configure FYSTACK_BTC_SWEEP_TASK_ID only after a real sweep task has been set to the correct MPC treasury destination. All deposit, settlement and withdrawal switches remain false.
+Confirmed BTC deposits remain in the satoshi ledger. Confirmed non-BTC deposits are credited to the separate asset ledger only after exact verified wallet, provider asset, network, destination address and transaction matching. Provider event and transaction keys are unique, so webhook retries do not create duplicate credits.
+
+Fystack's signer threshold remains mandatory for outgoing BTC broadcasts. Legacy generic deposit/withdrawal flows and broker-based trade execution are separate capabilities and are not represented as available through the Hyper wallet integration.
+
