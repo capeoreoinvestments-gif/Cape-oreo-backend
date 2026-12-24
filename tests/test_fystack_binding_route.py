@@ -139,11 +139,93 @@ class FystackWalletBindingRouteTests(unittest.TestCase):
         self.assertFalse(backend.is_bitcoin_mainnet_address("bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlq"))
         self.assertFalse(backend.is_bitcoin_mainnet_address("1BoatSLRHtKNngkdXEeobR76b53LETtpy1"))
 
+
+    def test_btc_balance_endpoint_returns_integer_satoshis_and_exact_btc_decimal(self):
+        class BalanceDB:
+            closed = False
+            def __init__(self):
+                self.calls = 0
+            def execute(self, sql, params=()):
+                self.calls += 1
+                return self
+            def fetchone(self):
+                if self.calls == 1:
+                    return {"id": "internal-user-1"}
+                return {"balance_sats": 12_500_000}
+            def close(self):
+                self.closed = True
+        db = BalanceDB()
+        request = Request("/api/bitcoin/balance")
+        request._auth_email = lambda: "customer@example.com"
+        with patch.object(backend.H, "_request_guard", return_value=None):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "_email_is_verified", return_value=True):
+                        with patch.object(backend, "get_db", return_value=db):
+                            result = backend.H._route(request, "GET")
+        self.assertEqual(result[0], 200)
+        self.assertEqual(result[1]["balance_sats"], 12_500_000)
+        self.assertEqual(result[1]["balance_btc"], "0.12500000")
+        self.assertEqual(result[1]["asset"], "BTC")
+        self.assertTrue(db.closed)
+
+    def test_btc_balance_is_not_available_when_settlement_is_disabled(self):
+        request = Request("/api/bitcoin/balance")
+        request._auth_email = lambda: "customer@example.com"
+        with patch.object(backend.H, "_request_guard", return_value=None):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", False):
+                    with patch.object(backend, "get_db", side_effect=AssertionError("DB must not be queried")):
+                        result = backend.H._route(request, "GET")
+        self.assertEqual(result[0], 503)
+
+    def test_btc_ledger_history_is_scoped_to_customer_and_omits_addresses(self):
+        class LedgerDB:
+            closed = False
+            def __init__(self):
+                self.calls = 0
+                self.params = []
+            def execute(self, sql, params=()):
+                self.calls += 1
+                self.params.append(params)
+                return self
+            def fetchone(self):
+                return {"id": "internal-user-1"}
+            def fetchall(self):
+                return [{
+                    "id": "btc-ledger-1",
+                    "provider_transaction_id": "provider-tx-1",
+                    "tx_hash": "a" * 64,
+                    "amount_sats": 12_500_000,
+                    "entry_type": "credit",
+                    "block_height": 900001,
+                    "created_at": "2026-12-24T10:00:00+00:00",
+                }]
+            def close(self):
+                self.closed = True
+        db = LedgerDB()
+        request = Request("/api/bitcoin/ledger?limit=25&offset=0")
+        request._auth_email = lambda: "customer@example.com"
+        with patch.object(backend.H, "_request_guard", return_value=None):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "_email_is_verified", return_value=True):
+                        with patch.object(backend, "get_db", return_value=db):
+                            result = backend.H._route(request, "GET")
+        self.assertEqual(result[0], 200)
+        entry = result[1]["entries"][0]
+        self.assertEqual(entry["amount_sats"], 12_500_000)
+        self.assertEqual(entry["amount_btc"], "0.12500000")
+        self.assertEqual(entry["tx_hash"], "a" * 64)
+        self.assertNotIn("address", entry)
+        self.assertEqual(db.params[-1], ("internal-user-1", 25, 0))
+        self.assertTrue(db.closed)
+
     def test_customer_address_is_never_exposed_when_bitcoin_activation_is_off(self):
         request = Request("/api/bitcoin/deposit-address")
         with patch.object(backend.H, "_request_guard", return_value=None):
-            with patch.object(backend, "ENABLE_DEPOSITS", False):
-                with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", False):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", False):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", False):
                     with patch.object(backend, "get_db", side_effect=AssertionError("database must not be queried")):
                         result = backend.H._route(request, "GET")
         self.assertEqual(result[0], 503)
@@ -167,8 +249,8 @@ class FystackWalletBindingRouteTests(unittest.TestCase):
         request = Request("/api/bitcoin/deposit-address")
         request._auth_email = lambda: "customer@example.com"
         with patch.object(backend.H, "_request_guard", return_value=None):
-            with patch.object(backend, "ENABLE_DEPOSITS", True):
-                with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
                     with patch.object(backend, "_email_is_verified", return_value=True):
                         with patch.object(backend, "get_db", return_value=db):
                             result = backend.H._route(request, "GET")

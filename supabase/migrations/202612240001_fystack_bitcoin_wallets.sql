@@ -61,6 +61,85 @@ CREATE TABLE IF NOT EXISTS fystack_webhook_inbox (
   UNIQUE (workspace_id, idempotency_key)
 );
 
+
+
+-- BTC has its own satoshi-denominated ledger. Never mix BTC units with the
+-- existing USD investment ledger_entries.amount field.
+CREATE TABLE IF NOT EXISTS bitcoin_ledger_entries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  wallet_binding_id TEXT NOT NULL REFERENCES fystack_wallet_bindings(id) ON DELETE RESTRICT,
+  provider_workspace_id TEXT NOT NULL,
+  provider_transaction_id TEXT NOT NULL,
+  provider_event_key TEXT NOT NULL,
+  provider_asset_id TEXT NOT NULL,
+  provider_network_id TEXT NOT NULL,
+  network_code TEXT NOT NULL CHECK (network_code = 'BTC_MAINNET'),
+  tx_hash TEXT,
+  amount_sats BIGINT NOT NULL CHECK (amount_sats > 0),
+  entry_type TEXT NOT NULL CHECK (entry_type IN ('credit','debit')),
+  block_height BIGINT,
+  created_at TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  UNIQUE (provider_workspace_id, provider_transaction_id),
+  UNIQUE (provider_workspace_id, provider_event_key)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_btc_ledger_binding_network_tx_type
+  ON bitcoin_ledger_entries(network_code, wallet_binding_id, tx_hash, entry_type)
+  WHERE tx_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_btc_ledger_user_created
+  ON bitcoin_ledger_entries(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_btc_ledger_binding
+  ON bitcoin_ledger_entries(wallet_binding_id, created_at DESC);
+
+
+
+CREATE TABLE IF NOT EXISTS bitcoin_withdrawal_requests (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  wallet_binding_id TEXT NOT NULL REFERENCES fystack_wallet_bindings(id) ON DELETE RESTRICT,
+  provider_wallet_id TEXT NOT NULL,
+  provider_asset_id TEXT NOT NULL,
+  provider_network_id TEXT NOT NULL,
+  network_code TEXT NOT NULL DEFAULT 'BTC_MAINNET'
+    CHECK (network_code = 'BTC_MAINNET'),
+  amount_sats BIGINT NOT NULL CHECK (amount_sats > 0),
+  destination_address TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending_approval'
+    CHECK (status IN (
+      'pending_approval','owner_approved','submitting','provider_pending_approval','queued',
+      'funding_gas','processing','executed','completed','failed','cancelled','rejected'
+    )),
+  request_fingerprint TEXT NOT NULL,
+  provider_idempotency_key TEXT NOT NULL UNIQUE,
+  provider_withdrawal_id TEXT,
+  provider_status TEXT,
+  owner_approved_by TEXT,
+  owner_approved_at TEXT,
+  tx_hash TEXT,
+  last_error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_btc_withdrawal_provider_id
+  ON bitcoin_withdrawal_requests(provider_withdrawal_id)
+  WHERE provider_withdrawal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_btc_withdrawals_user_status
+  ON bitcoin_withdrawal_requests(user_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_btc_withdrawals_reservation
+  ON bitcoin_withdrawal_requests(user_id, status)
+  WHERE status IN (
+    'pending_approval','owner_approved','submitting','provider_pending_approval','queued',
+    'funding_gas','processing','executed'
+  );
+
+ALTER TABLE fystack_webhook_inbox ADD COLUMN IF NOT EXISTS settlement_note TEXT;
+ALTER TABLE fystack_webhook_inbox ADD COLUMN IF NOT EXISTS matched_wallet_binding_id TEXT
+  REFERENCES fystack_wallet_bindings(id) ON DELETE RESTRICT;
+ALTER TABLE fystack_webhook_inbox ADD COLUMN IF NOT EXISTS matched_user_id TEXT
+  REFERENCES users(id) ON DELETE RESTRICT;
+
 ALTER TABLE deposits ADD COLUMN IF NOT EXISTS fystack_wallet_binding_id TEXT
   REFERENCES fystack_wallet_bindings(id) ON DELETE RESTRICT;
 ALTER TABLE deposits ADD COLUMN IF NOT EXISTS provider_event_key TEXT;

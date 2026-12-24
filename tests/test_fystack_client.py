@@ -188,6 +188,51 @@ class FystackClientTests(unittest.TestCase):
         self.assertIn("/networks?search=Bitcoin", request.call_args_list[0].args[1])
         self.assertIn("network_id=12345678-1234-1234-1234-123456789012", request.call_args_list[1].args[1])
 
+
+    def test_btc_withdrawal_sends_whole_btc_amount_and_stable_idempotency_key(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        wallet_id = "12345678-1234-1234-1234-123456789012"
+        asset_id = "32345678-1234-1234-1234-123456789012"
+        request_id = "42345678-1234-1234-1234-123456789012"
+        with patch.object(client, "request", return_value={"id": "provider-withdrawal"}) as request:
+            client.request_btc_withdrawal(
+                wallet_id, asset_id, 12_500_000,
+                "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh", request_id,
+            )
+        request.assert_called_once_with(
+            "POST",
+            "/wallets/" + wallet_id + "/request-withdrawal",
+            {
+                "asset_id": asset_id,
+                "amount": "0.12500000",
+                "recipient_address": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+            },
+            idempotency_key=request_id,
+        )
+
+    def test_btc_withdrawal_client_rejects_non_uuid_idempotency_key(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with self.assertRaises(ValueError):
+            client.request_btc_withdrawal(
+                "12345678-1234-1234-1234-123456789012",
+                "32345678-1234-1234-1234-123456789012",
+                1,
+                "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                "not-a-uuid",
+            )
+
+    def test_get_btc_withdrawal_status_is_read_only(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        wallet_id = "12345678-1234-1234-1234-123456789012"
+        withdrawal_id = "42345678-1234-1234-1234-123456789012"
+        with patch.object(client, "request", return_value={"id": withdrawal_id}) as request:
+            result = client.get_withdrawal_status(wallet_id, withdrawal_id)
+        self.assertEqual(result["id"], withdrawal_id)
+        request.assert_called_once_with(
+            "GET",
+            "/wallets/" + wallet_id + "/withdrawals/" + withdrawal_id,
+        )
+
     def test_workspace_wallet_inventory_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")
         with patch.object(client, "request", return_value=[]) as request:

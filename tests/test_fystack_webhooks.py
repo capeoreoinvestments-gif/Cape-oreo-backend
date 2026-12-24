@@ -10,7 +10,9 @@ from fystack_webhooks import (
     FystackWebhookIdempotencyConflict,
     FystackWebhookPayloadError,
     FystackWebhookVerificationError,
+    btc_amount_to_satoshis,
     canonicalize_webhook_payload,
+    settle_confirmed_btc_deposit,
     store_verified_webhook,
     verify_fystack_webhook,
 )
@@ -54,6 +56,155 @@ class FakeInboxDB:
 
     def rollback(self):
         self.rollbacks += 1
+
+
+
+class SettlementCursor:
+    def __init__(self, rowcount=0, row=None, rows=None):
+        self.rowcount = rowcount
+        self.row = row
+        self.rows = rows or []
+
+    def fetchone(self):
+        return self.row
+
+    def fetchall(self):
+        return self.rows
+
+
+class FakeBtcSettlementDB:
+    def __init__(self, match=True, insert_rowcount=1, existing=None):
+        self.match = match
+        self.insert_rowcount = insert_rowcount
+        self.existing = existing
+        self.calls = []
+        self.commits = 0
+        self.rollbacks = 0
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        compact = " ".join(sql.split())
+        if "FROM fystack_wallet_bindings b JOIN bitcoin_deposit_addresses" in compact:
+            rows = []
+            if self.match:
+                rows = [{
+                    "binding_id": "binding-1",
+                    "user_id": "customer-1",
+                    "provider_user_id": None,
+                    "address": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                    "provider_asset_id": "32345678-1234-1234-1234-123456789012",
+                    "provider_network_id": "22345678-1234-1234-1234-123456789012",
+                    "network_code": "BTC_MAINNET",
+                }]
+            return SettlementCursor(rows=rows)
+        if compact.startswith("UPDATE fystack_wallet_bindings"):
+            return SettlementCursor(rowcount=1)
+        if compact.startswith("INSERT INTO bitcoin_ledger_entries"):
+            return SettlementCursor(rowcount=self.insert_rowcount)
+        if "FROM bitcoin_ledger_entries" in compact:
+            return SettlementCursor(row=self.existing)
+        if compact.startswith("UPDATE fystack_webhook_inbox"):
+            return SettlementCursor(rowcount=1)
+        raise AssertionError("Unexpected settlement SQL: " + compact)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class BtcSettlementTests(unittest.TestCase):
+    def setUp(self):
+        self.payload = {
+            "webhook_id": "webhook-btc-1",
+            "resource_id": "provider-tx-1",
+            "workspace_id": "workspace-1",
+            "event": "deposit.confirmed",
+            "payload": {
+                "id": "provider-tx-1",
+                "idempotency_key": "deposit-event-btc-1",
+                "wallet_id": "12345678-1234-1234-1234-123456789012",
+                "user_id": "provider-user-1",
+                "workspace_id": "workspace-1",
+                "asset_id": "32345678-1234-1234-1234-123456789012",
+                "network_id": "22345678-1234-1234-1234-123456789012",
+                "amount": "0.125",
+                "direction": "in",
+                "status": "confirmed",
+                "tx_hash": "a" * 64,
+                "to_address": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                "block_number": 900001,
+                "asset": {"symbol": "BTC", "decimals": 8},
+                "network": {"internal_code": "BTC_MAINNET"},
+            },
+        }
+
+    def test_btc_amount_converts_exactly_to_satoshis(self):
+        self.assertEqual(btc_amount_to_satoshis("0.125"), 12_500_000)
+        self.assertEqual(btc_amount_to_satoshis("0.00000001"), 1)
+        self.assertEqual(btc_amount_to_satoshis("21000000"), 2_100_000_000_000_000)
+
+    def test_btc_amount_rejects_precision_overflow_zero_and_infinity(self):
+        for amount in ("0.000000001", "0", "-1", "NaN", "Infinity", "21000001"):
+            with self.subTest(amount=amount):
+                with self.assertRaises(FystackWebhookPayloadError):
+                    btc_amount_to_satoshis(amount)
+
+    def test_confirmed_matching_deposit_posts_satoshi_ledger_entry(self):
+        db = FakeBtcSettlementDB(match=True, insert_rowcount=1)
+        result = settle_confirmed_btc_deposit(db, "workspace-1", self.payload)
+        self.assertTrue(result["settled"])
+        self.assertFalse(result["duplicate"])
+        self.assertEqual(result["amount_sats"], 12_500_000)
+        insert = next(params for sql, params in db.calls if "INSERT INTO bitcoin_ledger_entries" in sql)
+        self.assertEqual(insert[9], 12_500_000)
+        self.assertEqual(db.commits, 1)
+        self.assertTrue(any("processing_status='processed'" in sql for sql, _ in db.calls))
+
+    def test_matching_duplicate_deposit_does_not_post_second_credit(self):
+        existing = {
+            "user_id": "customer-1",
+            "wallet_binding_id": "binding-1",
+            "provider_transaction_id": "provider-tx-1",
+            "provider_event_key": "deposit:deposit-event-btc-1",
+            "amount_sats": 12_500_000,
+            "tx_hash": "a" * 64,
+        }
+        db = FakeBtcSettlementDB(match=True, insert_rowcount=0, existing=existing)
+        result = settle_confirmed_btc_deposit(db, "workspace-1", self.payload)
+        self.assertTrue(result["settled"])
+        self.assertTrue(result["duplicate"])
+        self.assertEqual(db.commits, 1)
+
+    def test_unmatched_destination_is_ignored_without_ledger_post(self):
+        db = FakeBtcSettlementDB(match=False)
+        result = settle_confirmed_btc_deposit(db, "workspace-1", self.payload)
+        self.assertFalse(result["settled"])
+        self.assertIn("No unique verified customer", result["reason"])
+        self.assertFalse(any("INSERT INTO bitcoin_ledger_entries" in sql for sql, _ in db.calls))
+        self.assertTrue(any("processing_status='ignored'" in sql for sql, _ in db.calls))
+        self.assertEqual(db.commits, 1)
+
+    def test_mismatched_provider_workspace_is_rejected_before_database_write(self):
+        payload = {
+            **self.payload,
+            "payload": {**self.payload["payload"], "workspace_id": "wrong-workspace"},
+        }
+        db = FakeBtcSettlementDB()
+        with self.assertRaises(FystackWebhookPayloadError):
+            settle_confirmed_btc_deposit(db, "workspace-1", payload)
+        self.assertEqual(db.calls, [])
+
+    def test_pending_or_outgoing_event_cannot_credit_btc(self):
+        payload = {
+            **self.payload,
+            "payload": {**self.payload["payload"], "status": "pending"},
+        }
+        db = FakeBtcSettlementDB()
+        result = settle_confirmed_btc_deposit(db, "workspace-1", payload)
+        self.assertFalse(result["settled"])
+        self.assertFalse(any("INSERT INTO bitcoin_ledger_entries" in sql for sql, _ in db.calls))
 
 
 class FystackWebhookTests(unittest.TestCase):

@@ -262,3 +262,186 @@ def store_verified_webhook(db, workspace_id: str, payload: dict[str, Any], event
         except Exception:
             pass
         raise
+
+
+def btc_amount_to_satoshis(amount: Any) -> int:
+    """Convert a Fystack BTC whole-unit decimal string to exact integer sats."""
+    try:
+        value = Decimal(str(amount))
+    except Exception as exc:
+        raise FystackWebhookPayloadError("BTC deposit amount is not a valid decimal.") from exc
+    if not value.is_finite() or value <= 0 or value > Decimal("21000000"):
+        raise FystackWebhookPayloadError("BTC deposit amount is outside the allowed range.")
+    satoshis = value * Decimal(100_000_000)
+    if satoshis != satoshis.to_integral_value():
+        raise FystackWebhookPayloadError("BTC deposit amount has more than eight decimal places.")
+    return int(satoshis)
+
+
+def _mark_inbox_ignored(db, workspace: str, idempotency_key: str, reason: str):
+    db.execute(
+        """UPDATE fystack_webhook_inbox
+           SET processing_status='ignored', processed_at=?, settlement_note=?
+           WHERE workspace_id=? AND idempotency_key=?""",
+        (
+            datetime.now(timezone.utc).isoformat(),
+            str(reason or "Deposit did not meet settlement requirements.")[:240],
+            workspace,
+            idempotency_key,
+        ),
+    )
+    db.commit()
+    return {"settled": False, "duplicate": False, "reason": str(reason)[:240]}
+
+
+def settle_confirmed_btc_deposit(db, workspace_id: str, payload: dict[str, Any]):
+    """Post one signed, confirmed and exactly matched BTC deposit in satoshis.
+
+    Requires a verified owner-attested wallet binding and an active address
+    that matches the signed Fystack webhook wallet, destination, BTC asset and
+    BTC mainnet network. All uniqueness and ledger effects commit atomically.
+    """
+    workspace = str(workspace_id or "").strip()
+    event = payload.get("event") if isinstance(payload, dict) else None
+    if event != "deposit.confirmed":
+        return {"settled": False, "duplicate": False, "reason": "Only deposit.confirmed events can settle."}
+    event_name, resource_id, idempotency_key = _event_identity(payload, "deposit.confirmed", workspace)
+    data = payload.get("payload") or {}
+
+    if str(data.get("status", "")).lower() != "confirmed":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction status is not confirmed.")
+    if str(data.get("direction", "")).lower() != "in":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction is not an incoming deposit.")
+
+    wallet = data.get("wallet") if isinstance(data.get("wallet"), dict) else {}
+    wallet_id = str(data.get("wallet_id") or wallet.get("id") or "").strip()
+    provider_user_id = str(data.get("user_id") or wallet.get("user_id") or "").strip()
+    asset_id = str(data.get("asset_id") or "").strip()
+    network_id = str(data.get("network_id") or "").strip()
+    to_address = str(data.get("to_address") or "").strip()
+    tx_hash = str(data.get("tx_hash") or "").strip().lower()
+    provider_tx_id = str(data.get("id") or resource_id).strip()
+    block_height = data.get("block_number")
+
+    uuid_pattern = re.compile(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    if not wallet_id or not uuid_pattern.fullmatch(wallet_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook wallet ID is missing or invalid.")
+    if not uuid_pattern.fullmatch(asset_id) or not uuid_pattern.fullmatch(network_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook BTC asset or network ID is missing or invalid.")
+    if not re.fullmatch(r"[0-9a-f]{64}", tx_hash):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook Bitcoin transaction hash is invalid.")
+    if not provider_tx_id or provider_tx_id != resource_id:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction ID does not match webhook resource ID.")
+    if not isinstance(block_height, int) or isinstance(block_height, bool) or block_height <= 0:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Confirmed transaction block height is missing or invalid.")
+    try:
+        amount_sats = btc_amount_to_satoshis(data.get("amount"))
+    except FystackWebhookPayloadError as exc:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, str(exc))
+
+    asset = data.get("asset") if isinstance(data.get("asset"), dict) else {}
+    if asset.get("symbol") is not None and str(asset.get("symbol")).upper() != "BTC":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider asset symbol is not BTC.")
+    if asset.get("decimals") is not None and asset.get("decimals") != 8:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider BTC asset decimals are not eight.")
+    network = data.get("network") if isinstance(data.get("network"), dict) else {}
+    if network.get("internal_code") is not None and str(network.get("internal_code")).upper() != "BTC_MAINNET":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider network is not Bitcoin Mainnet.")
+
+    rows = db.execute(
+        """SELECT b.id AS binding_id, b.user_id, b.provider_user_id,
+                  a.address, a.provider_asset_id, a.provider_network_id, a.network_code
+           FROM fystack_wallet_bindings b
+           JOIN bitcoin_deposit_addresses a ON a.wallet_binding_id=b.id AND a.user_id=b.user_id
+           WHERE b.workspace_id=? AND b.provider_wallet_id=?
+             AND b.ownership_status='verified' AND a.status='active'""",
+        (workspace, wallet_id),
+    ).fetchall()
+
+    matched = []
+    for row in rows:
+        saved_address = str(row["address"] or "").strip()
+        if saved_address.lower().startswith("bc1") and to_address.lower().startswith("bc1"):
+            address_matches = saved_address.lower() == to_address.lower()
+        else:
+            address_matches = saved_address == to_address
+        if (
+            address_matches
+            and str(row["provider_asset_id"]) == asset_id
+            and str(row["provider_network_id"]) == network_id
+            and str(row["network_code"]).upper() == "BTC_MAINNET"
+        ):
+            matched.append(row)
+    if len(matched) != 1:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "No unique verified customer BTC Mainnet address matches this provider deposit.")
+
+    binding = matched[0]
+    bound_provider_user = str(binding["provider_user_id"] or "").strip()
+    if bound_provider_user and (not provider_user_id or bound_provider_user != provider_user_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Fystack provider user ID does not match the verified wallet binding.")
+
+    # Once the signed provider webhook confirms the owner-bound wallet/address,
+    # retain its provider-side principal ID for future consistency checks.
+    if provider_user_id and not bound_provider_user:
+        db.execute(
+            """UPDATE fystack_wallet_bindings SET provider_user_id=?, updated_at=?
+               WHERE id=? AND (provider_user_id IS NULL OR provider_user_id='')""",
+            (provider_user_id, datetime.now(timezone.utc).isoformat(), binding["binding_id"]),
+        )
+
+    now = datetime.now(timezone.utc).isoformat()
+    ledger_id = "btc-led-" + secrets.token_hex(12)
+    cursor = db.execute(
+        """INSERT INTO bitcoin_ledger_entries
+           (id, user_id, wallet_binding_id, provider_workspace_id,
+            provider_transaction_id, provider_event_key, provider_asset_id,
+            provider_network_id, network_code, tx_hash, amount_sats,
+            entry_type, block_height, created_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'BTC_MAINNET', ?, ?, 'credit', ?, ?, 'fystack_webhook')
+           ON CONFLICT DO NOTHING""",
+        (
+            ledger_id, binding["user_id"], binding["binding_id"], workspace,
+            provider_tx_id, idempotency_key, asset_id, network_id, tx_hash,
+            amount_sats, block_height, now,
+        ),
+    )
+    if cursor.rowcount == 0:
+        existing = db.execute(
+            """SELECT user_id, wallet_binding_id, provider_transaction_id,
+                      provider_event_key, amount_sats, tx_hash
+               FROM bitcoin_ledger_entries
+               WHERE provider_workspace_id=? AND
+                 (provider_transaction_id=? OR provider_event_key=? OR
+                  (network_code='BTC_MAINNET' AND wallet_binding_id=? AND tx_hash=? AND entry_type='credit'))
+               LIMIT 1""",
+            (workspace, provider_tx_id, idempotency_key, binding["binding_id"], tx_hash),
+        ).fetchone()
+        if not existing:
+            raise FystackWebhookIdempotencyConflict("BTC ledger uniqueness conflict could not be reconciled.")
+        same = (
+            str(existing["user_id"]) == str(binding["user_id"])
+            and str(existing["wallet_binding_id"]) == str(binding["binding_id"])
+            and str(existing["provider_transaction_id"]) == provider_tx_id
+            and str(existing["provider_event_key"]) == idempotency_key
+            and int(existing["amount_sats"]) == amount_sats
+            and str(existing["tx_hash"]).lower() == tx_hash
+        )
+        if not same:
+            raise FystackWebhookIdempotencyConflict("Provider reused a transaction or event key with different BTC ledger details.")
+
+    db.execute(
+        """UPDATE fystack_webhook_inbox
+           SET processing_status='processed', processed_at=?, settlement_note='BTC deposit credited to satoshi ledger'
+           WHERE workspace_id=? AND idempotency_key=?""",
+        (now, workspace, idempotency_key),
+    )
+    db.commit()
+    return {
+        "settled": True,
+        "duplicate": cursor.rowcount == 0,
+        "provider_transaction_id": provider_tx_id,
+        "amount_sats": amount_sats,
+        "ledger_entry_id": ledger_id if cursor.rowcount == 1 else None,
+    }
