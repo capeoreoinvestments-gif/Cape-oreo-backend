@@ -1263,8 +1263,7 @@ class H(BaseHTTPRequestHandler):
             db = None
             settlement = None
             settlement_active = (
-                ENABLE_DEPOSITS
-                and ENABLE_FYSTACK_BTC_DEPOSITS
+                ENABLE_FYSTACK_BTC_DEPOSITS
                 and ENABLE_FYSTACK_BTC_SETTLEMENT
             )
             if settlement_active and body.get("event") == "deposit.confirmed":
@@ -1749,8 +1748,7 @@ class H(BaseHTTPRequestHandler):
                     ).fetchone()
                     _balance_sats = int(_balance_row["balance_sats"] or 0)
                     _receiving_enabled = bool(
-                        ENABLE_DEPOSITS
-                        and ENABLE_FYSTACK_BTC_DEPOSITS
+                        ENABLE_FYSTACK_BTC_DEPOSITS
                         and ENABLE_FYSTACK_BTC_SETTLEMENT
                     )
                     _address = str(_row["address"] or "").strip()
