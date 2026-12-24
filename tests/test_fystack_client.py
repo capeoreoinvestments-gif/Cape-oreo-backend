@@ -86,6 +86,41 @@ class FystackClientTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 client.list_workspace_wallets()
 
+
+
+    def test_request_signs_full_api_path_without_query_parameters(self):
+        client = FystackClient("key", "secret", "workspace-id")
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit): return b'[]'
+
+        captured = {}
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["method"] = request.get_method()
+            return Response()
+
+        with patch("fystack_client.compute_signature", return_value="test-signature") as sign:
+            with patch("fystack_client.urllib.request.urlopen", side_effect=fake_urlopen):
+                result = client.list_workspace_wallets(limit=25, offset=50)
+
+        self.assertEqual(result, [])
+        sign.assert_called_once_with(
+            "secret",
+            "GET",
+            "/api/v1/workspaces/workspace-id/wallets",
+            sign.call_args.args[3],
+            "",
+        )
+        self.assertEqual(
+            captured["url"],
+            "https://api.fystack.io/api/v1/workspaces/workspace-id/wallets?limit=25&offset=50",
+        )
+        self.assertEqual(captured["method"], "GET")
+
     def test_workspace_wallet_inventory_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")
         with patch.object(client, "request", return_value={"success": True}) as request:

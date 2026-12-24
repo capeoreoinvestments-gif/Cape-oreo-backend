@@ -65,7 +65,12 @@ class FystackClient:
         method = method.upper()
         body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) if payload is not None else ""
         timestamp = str(int(time.time()))
-        signature = compute_signature(self.api_secret, method, path, timestamp, body)
+        # Fystack's canonical request path includes the /api/v1 prefix and
+        # excludes the query string. The transmitted URL still retains queries.
+        endpoint_path = urllib.parse.urlsplit(path)
+        base_path = urllib.parse.urlsplit(BASE_URL).path.rstrip("/")
+        canonical_path = base_path + endpoint_path.path
+        signature = compute_signature(self.api_secret, method, canonical_path, timestamp, body)
         headers = {
             "Accept": "application/json",
             "ACCESS-API-KEY": self.api_key,
