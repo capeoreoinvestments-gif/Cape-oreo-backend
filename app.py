@@ -835,12 +835,19 @@ def list_account_transactions(email, limit=100):
         ).fetchone()
         user_id = str(user_row["id"]) if user_row else ""
         bitcoin_rows = []
+        bitcoin_withdrawal_rows = []
         crypto_rows = []
         if user_id:
             bitcoin_rows = db.execute(
                 """SELECT id,network_code,amount_sats,entry_type,tx_hash,
                           provider_transaction_id,created_at
                    FROM bitcoin_ledger_entries
+                   WHERE user_id=? ORDER BY created_at DESC LIMIT ?""",
+                (user_id, limit),
+            ).fetchall()
+            bitcoin_withdrawal_rows = db.execute(
+                """SELECT id,amount_sats,destination_address,status,tx_hash,created_at
+                   FROM bitcoin_withdrawal_requests
                    WHERE user_id=? ORDER BY created_at DESC LIMIT ?""",
                 (user_id, limit),
             ).fetchall()
@@ -934,6 +941,7 @@ def list_account_transactions(email, limit=100):
             "source": "withdrawal_request",
         })
 
+    btc_ledger_hashes = set()
     for row in bitcoin_rows:
         item = dict(row)
         sats = int(item.get("amount_sats") or 0)
@@ -945,6 +953,8 @@ def list_account_transactions(email, limit=100):
         sign = 1 if entry_type == "credit" else -1
         amount_decimal = Decimal(sats) / Decimal(100_000_000)
         tx_hash = str(item.get("tx_hash") or "").strip()
+        if tx_hash:
+            btc_ledger_hashes.add(tx_hash.lower())
         provider_id = str(item.get("provider_transaction_id") or "").strip()
         network = str(item.get("network_code") or "BTC_MAINNET")
         detail = "BTC • " + network + " • Fystack confirmed ledger entry" + ((" • TX " + tx_hash) if tx_hash else "")
@@ -963,6 +973,48 @@ def list_account_transactions(email, limit=100):
             "baseUnits": str(sats),
             "assetDecimals": 8,
             "source": "bitcoin_ledger",
+        })
+
+    btc_status_labels = {
+        "pending_approval": "Pending owner review",
+        "owner_approved": "Owner approved",
+        "submitting": "Submitting to Fystack",
+        "provider_pending_approval": "Awaiting Fystack signer approval",
+        "queued": "Queued",
+        "funding_gas": "Funding network fee",
+        "processing": "Processing",
+        "executed": "Awaiting final confirmation",
+        "completed": "Completed",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+        "rejected": "Rejected",
+    }
+    for row in bitcoin_withdrawal_rows:
+        item = dict(row)
+        sats = int(item.get("amount_sats") or 0)
+        if sats <= 0:
+            continue
+        tx_hash = str(item.get("tx_hash") or "").strip()
+        if tx_hash and tx_hash.lower() in btc_ledger_hashes:
+            continue
+        status_key = str(item.get("status") or "pending_approval").lower()
+        amount_decimal = Decimal(sats) / Decimal(100_000_000)
+        destination = str(item.get("destination_address") or "")
+        transactions.append({
+            "id": str(item.get("id") or ""),
+            "type": "Withdrawal",
+            "detail": "BTC • BTC_MAINNET • " + btc_status_labels.get(status_key, status_key.replace("_", " ")) + ((" • To " + destination) if destination else ""),
+            "date": str(item.get("created_at") or ""),
+            "amount": "-" + format(amount_decimal, ".8f") + " BTC",
+            "amountNum": -float(amount_decimal),
+            "currency": "BTC",
+            "network": "BTC_MAINNET",
+            "status": btc_status_labels.get(status_key, status_key.replace("_", " ").title()),
+            "reference": str(item.get("id") or ""),
+            "txHash": tx_hash,
+            "baseUnits": str(sats),
+            "assetDecimals": 8,
+            "source": "bitcoin_withdrawal_request",
         })
 
     for row in crypto_rows:
