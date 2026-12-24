@@ -206,13 +206,32 @@ class FystackClient:
             raise FystackAPIError(502, "Fystack returned an unexpected network catalog format.")
         return result
 
-    def list_assets(self, search: str = "BTC", network_id: str | None = None):
-        """Read Fystack asset catalog with an optional exact network filter."""
-        params = [("search", str(search or "BTC")[:80])]
+    def list_assets(
+        self,
+        search: str | None = "BTC",
+        network_id: str | None = None,
+        *,
+        is_whitelisted: bool | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ):
+        """Read Fystack's asset catalog, optionally returning every whitelisted asset on a network."""
+        params = []
+        if search is not None and str(search).strip():
+            params.append(("search", str(search).strip()[:80]))
         if network_id:
             if not re.fullmatch(r"[A-Fa-f0-9-]{36}", str(network_id)):
                 raise ValueError("Invalid Fystack network identifier.")
             params.append(("network_id", str(network_id)))
+        if is_whitelisted is not None:
+            if not isinstance(is_whitelisted, bool):
+                raise ValueError("is_whitelisted must be a boolean.")
+            params.append(("is_whitelisted", "true" if is_whitelisted else "false"))
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
+            raise ValueError("Asset catalog limit must be between 1 and 1000.")
+        if not isinstance(offset, int) or isinstance(offset, bool) or not 0 <= offset <= 100000:
+            raise ValueError("Asset catalog offset must be between 0 and 100000.")
+        params.extend((("limit", str(limit)), ("offset", str(offset))))
         query = urllib.parse.urlencode(params)
         result = self.request("GET", f"/assets?{query}")
         if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):

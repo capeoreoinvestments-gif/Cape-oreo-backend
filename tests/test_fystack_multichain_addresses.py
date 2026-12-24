@@ -11,6 +11,7 @@ BTC_NETWORK_ID = "22345678-1234-1234-1234-123456789012"
 BTC_ASSET_ID = "32345678-1234-1234-1234-123456789012"
 ETH_NETWORK_ID = "42345678-1234-1234-1234-123456789012"
 ETH_ASSET_ID = "52345678-1234-1234-1234-123456789012"
+USDC_ASSET_ID = "53345678-1234-1234-1234-123456789012"
 SOL_NETWORK_ID = "62345678-1234-1234-1234-123456789012"
 SOL_ASSET_ID = "72345678-1234-1234-1234-123456789012"
 TRON_NETWORK_ID = "82345678-1234-1234-1234-123456789012"
@@ -85,9 +86,19 @@ class MultiChainFystack:
             BTC_NETWORK_ID: [{"id": BTC_ASSET_ID, "symbol": "BTC", "name": "Bitcoin",
                               "network_id": BTC_NETWORK_ID, "is_native": True,
                               "is_whitelisted": True, "address_type": "btc", "decimals": 8}],
-            ETH_NETWORK_ID: [{"id": ETH_ASSET_ID, "symbol": "ETH", "name": "Ethereum",
-                              "network_id": ETH_NETWORK_ID, "is_native": True,
-                              "is_whitelisted": True, "address_type": "evm", "decimals": 18}],
+            ETH_NETWORK_ID: [
+                {"id": ETH_ASSET_ID, "symbol": "ETH", "name": "Ethereum",
+                 "network_id": ETH_NETWORK_ID, "is_native": True,
+                 "is_whitelisted": True, "address_type": "evm", "decimals": 18},
+                {"id": USDC_ASSET_ID, "symbol": "USDC", "name": "USD Coin",
+                 "network_id": ETH_NETWORK_ID, "is_native": False,
+                 "is_whitelisted": True, "address_type": "evm", "decimals": 6,
+                 "address": "0x" + "b" * 40},
+                {"id": "a2345678-1234-1234-1234-123456789012", "symbol": "SCAM",
+                 "name": "Non-whitelisted token", "network_id": ETH_NETWORK_ID,
+                 "is_native": False, "is_whitelisted": False, "address_type": "evm",
+                 "decimals": 18, "address": "0x" + "c" * 40},
+            ],
             SOL_NETWORK_ID: [{"id": SOL_ASSET_ID, "symbol": "SOL", "name": "Solana",
                               "network_id": SOL_NETWORK_ID, "is_native": True,
                               "is_whitelisted": True, "address_type": "sol", "decimals": 9}],
@@ -98,6 +109,7 @@ class MultiChainFystack:
         self.addresses = {
             BTC_ASSET_ID: BTC_ADDRESS,
             ETH_ASSET_ID: "0x" + "a" * 40,
+            USDC_ASSET_ID: "0x" + "a" * 40,
             SOL_ASSET_ID: "11111111111111111111111111111111",
             TRON_ASSET_ID: "T" + "1" * 33,
         }
@@ -105,8 +117,15 @@ class MultiChainFystack:
     def list_networks(self, search=""):
         return self.networks
 
-    def list_assets(self, search="", network_id=None):
-        return self.assets.get(network_id, [])
+    def list_assets(self, search=None, network_id=None, is_whitelisted=None, limit=1000, offset=0):
+        assets = list(self.assets.get(network_id, []))
+        if is_whitelisted is not None:
+            assets = [asset for asset in assets if asset.get("is_whitelisted") is is_whitelisted]
+        if search:
+            needle = str(search).lower()
+            assets = [asset for asset in assets if needle in str(asset.get("symbol", "")).lower()
+                      or needle in str(asset.get("name", "")).lower()]
+        return assets[offset:offset + limit]
 
     def add_asset_to_wallet(self, wallet_id, asset_id):
         self.asset_attach_calls.append((wallet_id, asset_id))
@@ -144,14 +163,14 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
         self.assertEqual(result[0], 200)
         self.assertTrue(result[1]["deposits_enabled"])
         addresses = result[1]["addresses"]
-        self.assertEqual({item["symbol"] for item in addresses}, {"BTC", "ETH", "SOL", "TRX"})
-        self.assertEqual(len(addresses), 4)
-        self.assertEqual(len(provider.asset_attach_calls), 4)
-        self.assertEqual(len(provider.address_calls), 4)
+        self.assertEqual({item["symbol"] for item in addresses}, {"BTC", "ETH", "USDC", "SOL", "TRX"})
+        self.assertEqual(len(addresses), 5)
+        self.assertEqual(len(provider.asset_attach_calls), 5)
+        self.assertEqual(len(provider.address_calls), 5)
         self.assertEqual({call[0] for call in provider.address_calls}, {WALLET_ID})
         self.assertTrue(all(item["receiving_enabled"] for item in addresses))
         self.assertTrue(all(item["address_source"] == "fystack_production" for item in addresses))
-        self.assertEqual(len(persist_db.saved), 4)
+        self.assertEqual(len(persist_db.saved), 5)
         self.assertEqual(persist_db.commits, 1)
         self.assertTrue(lookup_db.closed)
         self.assertTrue(persist_db.closed)

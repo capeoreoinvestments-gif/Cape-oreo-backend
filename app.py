@@ -1778,15 +1778,8 @@ class H(BaseHTTPRequestHandler):
                         except Exception: pass
                     return self._json(503, {"error": "Customer Hyper wallet could not be loaded."})
 
-                _supported_networks = {
-                    "BTC_MAINNET": {"BTC"},
-                    "ETHEREUM_MAINNET": {"ETH", "USDT"},
-                    "BASE_MAINNET": {"ETH", "USDT"},
-                    "POLYGON_MAINNET": {"POL", "USDT"},
-                    "BSC_MAINNET": {"BNB", "USDT"},
-                    "SOL_MAINNET": {"SOL"},
-                    "TRON_MAINNET": {"TRX", "USDT"},
-                }
+                # Supported production mainnets and their native asset/address families.
+                # Token assets are not hard-coded: Fystack's own whitelist is the source of truth.
                 _network_searches = {
                     "Bitcoin": "BTC_MAINNET",
                     "Ethereum": "ETHEREUM_MAINNET",
@@ -1795,6 +1788,15 @@ class H(BaseHTTPRequestHandler):
                     "BNB": "BSC_MAINNET",
                     "Solana": "SOL_MAINNET",
                     "Tron": "TRON_MAINNET",
+                }
+                _native_symbols = {
+                    "BTC_MAINNET": "BTC",
+                    "ETHEREUM_MAINNET": "ETH",
+                    "BASE_MAINNET": "ETH",
+                    "POLYGON_MAINNET": "POL",
+                    "BSC_MAINNET": "BNB",
+                    "SOL_MAINNET": "SOL",
+                    "TRON_MAINNET": "TRX",
                 }
                 _address_types = {
                     "BTC_MAINNET": "btc",
@@ -1830,8 +1832,9 @@ class H(BaseHTTPRequestHandler):
                     if not isinstance(_network, dict):
                         continue
                     _network_code = str(_network.get("internal_code") or "").upper()
-                    _allowed_symbols = _supported_networks.get(_network_code)
-                    if not _allowed_symbols:
+                    _native_symbol = _native_symbols.get(_network_code)
+                    _expected_address_type = _address_types.get(_network_code)
+                    if not _native_symbol or not _expected_address_type:
                         continue
                     if (
                         _network.get("is_testnet") is True
@@ -1844,25 +1847,46 @@ class H(BaseHTTPRequestHandler):
                     _network_id = str(_network.get("id") or "")
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _network_id):
                         continue
-                    _asset_by_id = {}
-                    for _asset_search in sorted(_allowed_symbols):
-                        try:
-                            for _catalog_asset in _client.list_assets(_asset_search, _network_id):
-                                if isinstance(_catalog_asset, dict) and _catalog_asset.get("id"):
-                                    _asset_by_id[str(_catalog_asset["id"])] = _catalog_asset
-                        except FystackAPIError:
-                            _warnings.append(_network_code + " " + _asset_search + ": asset catalog unavailable")
+                    try:
+                        # Pull the entire Fystack workspace whitelist for this exact network.
+                        # This includes all provider-approved tokens, not only a hard-coded
+                        # shortlist such as USDT.
+                        _network_assets = _client.list_assets(
+                            search=None,
+                            network_id=_network_id,
+                            is_whitelisted=True,
+                            limit=1000,
+                            offset=0,
+                        )
+                    except FystackAPIError:
+                        _warnings.append(_network_code + ": whitelisted asset catalog unavailable")
+                        continue
+                    _asset_by_id = {
+                        str(_asset.get("id")): _asset
+                        for _asset in _network_assets
+                        if isinstance(_asset, dict) and _asset.get("id")
+                    }
                     for _asset in _asset_by_id.values():
-                        _symbol = str(_asset.get("symbol") or "").upper()
-                        if _symbol not in _allowed_symbols:
+                        _symbol = str(_asset.get("symbol") or "").strip().upper()
+                        if not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,15}", _symbol):
                             continue
                         if _asset.get("network_id") and str(_asset.get("network_id")) != _network_id:
                             continue
                         if _asset.get("is_whitelisted") is not True or _asset.get("disabled") is True:
                             continue
-                        if _symbol != "USDT" and _asset.get("is_native") is not True:
+                        _is_native = _asset.get("is_native") is True
+                        if _is_native and _symbol != _native_symbol:
                             continue
-                        if _symbol == "USDT" and _network_code not in ("ETHEREUM_MAINNET", "BSC_MAINNET", "TRON_MAINNET"):
+                        # Only the chain's native asset is accepted on Bitcoin. On
+                        # account-based chains, any Fystack-whitelisted token is eligible.
+                        if not _is_native and _network_code == "BTC_MAINNET":
+                            continue
+                        _address_type = str(_asset.get("address_type") or _expected_address_type).strip().lower()
+                        if _address_type != _expected_address_type:
+                            continue
+                        # Fystack assets expose a contract address for token assets.
+                        # Require it so an incomplete catalog row is never exposed.
+                        if not _is_native and not str(_asset.get("address") or "").strip():
                             continue
                         _asset_id = str(_asset.get("id") or "")
                         if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _asset_id):

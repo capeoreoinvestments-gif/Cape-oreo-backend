@@ -162,11 +162,24 @@ def _event_identity(payload: dict[str, Any], event_header: str, workspace_id: st
         provider_key = event_data.get("idempotency_key")
         if not isinstance(provider_key, str) or not provider_key.strip() or len(provider_key) > 256:
             raise FystackWebhookPayloadError("Deposit webhook idempotency_key is missing or invalid.")
-        idempotency_key = "deposit:" + provider_key.strip()
+        # Fystack sends lifecycle updates (pending, confirmed) with the same
+        # provider deposit idempotency key. Inbox idempotency must therefore
+        # include the event stage, while the financial ledger below keeps the
+        # stable provider deposit key across those stages.
+        idempotency_key = "deposit:" + provider_key.strip() + ":" + event
     else:
         idempotency_key = event + ":" + resource_id.strip()
 
     return event, resource_id.strip(), idempotency_key
+
+
+def _deposit_ledger_event_key(payload: dict[str, Any]) -> str:
+    """Stable provider deposit key shared by pending and confirmed lifecycle events."""
+    data = payload.get("payload") if isinstance(payload, dict) else None
+    provider_key = data.get("idempotency_key") if isinstance(data, dict) else None
+    if not isinstance(provider_key, str) or not provider_key.strip() or len(provider_key) > 256:
+        raise FystackWebhookPayloadError("Deposit webhook idempotency_key is missing or invalid.")
+    return "deposit:" + provider_key.strip()
 
 
 def sanitize_webhook_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +319,7 @@ def settle_confirmed_btc_deposit(db, workspace_id: str, payload: dict[str, Any])
     if event != "deposit.confirmed":
         return {"settled": False, "duplicate": False, "reason": "Only deposit.confirmed events can settle."}
     event_name, resource_id, idempotency_key = _event_identity(payload, "deposit.confirmed", workspace)
+    ledger_event_key = _deposit_ledger_event_key(payload)
     data = payload.get("payload") or {}
 
     if str(data.get("status", "")).lower() != "confirmed":
@@ -403,7 +417,7 @@ def settle_confirmed_btc_deposit(db, workspace_id: str, payload: dict[str, Any])
            ON CONFLICT DO NOTHING""",
         (
             ledger_id, binding["user_id"], binding["binding_id"], workspace,
-            provider_tx_id, idempotency_key, asset_id, network_id, tx_hash,
+            provider_tx_id, ledger_event_key, asset_id, network_id, tx_hash,
             amount_sats, block_height, now,
         ),
     )
@@ -424,7 +438,7 @@ def settle_confirmed_btc_deposit(db, workspace_id: str, payload: dict[str, Any])
             str(existing["user_id"]) == str(binding["user_id"])
             and str(existing["wallet_binding_id"]) == str(binding["binding_id"])
             and str(existing["provider_transaction_id"]) == provider_tx_id
-            and str(existing["provider_event_key"]) == idempotency_key
+            and str(existing["provider_event_key"]) == ledger_event_key
             and int(existing["amount_sats"]) == amount_sats
             and str(existing["tx_hash"]).lower() == tx_hash
         )
@@ -458,6 +472,7 @@ def settle_confirmed_multichain_deposit(db, workspace_id: str, payload: dict[str
     if not isinstance(payload, dict) or payload.get("event") != "deposit.confirmed":
         return {"settled": False, "duplicate": False, "reason": "Only deposit.confirmed events can settle."}
     _, resource_id, idempotency_key = _event_identity(payload, "deposit.confirmed", workspace)
+    ledger_event_key = _deposit_ledger_event_key(payload)
     data = payload.get("payload") or {}
     if str(data.get("status", "")).lower() != "confirmed":
         return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction status is not confirmed.")
@@ -578,7 +593,7 @@ def settle_confirmed_multichain_deposit(db, workspace_id: str, payload: dict[str
            ON CONFLICT DO NOTHING""",
         (
             ledger_id, binding["user_id"], binding["wallet_binding_id"], workspace,
-            provider_tx_id, idempotency_key, asset_id, network_id, binding["network_code"],
+            provider_tx_id, ledger_event_key, asset_id, network_id, binding["network_code"],
             asset_symbol, decimals, tx_hash, amount_base_units, block_height, now,
         ),
     )
@@ -602,7 +617,7 @@ def settle_confirmed_multichain_deposit(db, workspace_id: str, payload: dict[str
             str(existing["user_id"]) == str(binding["user_id"])
             and str(existing["wallet_binding_id"]) == str(binding["wallet_binding_id"])
             and str(existing["provider_transaction_id"]) == provider_tx_id
-            and str(existing["provider_event_key"]) == idempotency_key
+            and str(existing["provider_event_key"]) == ledger_event_key
             and str(existing["provider_asset_id"]) == asset_id
             and str(existing["provider_network_id"]) == network_id
             and int(existing["amount_base_units"]) == amount_base_units

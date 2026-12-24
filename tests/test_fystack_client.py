@@ -189,6 +189,35 @@ class FystackClientTests(unittest.TestCase):
         self.assertIn("network_id=12345678-1234-1234-1234-123456789012", request.call_args_list[1].args[1])
 
 
+    def test_whitelisted_assets_can_be_fetched_without_a_symbol_search(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        network_id = "12345678-1234-1234-1234-123456789012"
+        with patch.object(client, "request", return_value=[
+            {"id": "asset-1", "symbol": "ETH", "is_whitelisted": True},
+            {"id": "asset-2", "symbol": "USDC", "is_whitelisted": True},
+        ]) as request:
+            assets = client.list_assets(
+                search=None,
+                network_id=network_id,
+                is_whitelisted=True,
+                limit=1000,
+                offset=0,
+            )
+        self.assertEqual(len(assets), 2)
+        request.assert_called_once_with(
+            "GET",
+            "/assets?network_id=" + network_id + "&is_whitelisted=true&limit=1000&offset=0",
+        )
+
+    def test_asset_catalog_rejects_invalid_pagination_and_filters(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        with self.assertRaises(ValueError):
+            client.list_assets(is_whitelisted="true")
+        with self.assertRaises(ValueError):
+            client.list_assets(limit=1001)
+        with self.assertRaises(ValueError):
+            client.list_assets(offset=-1)
+
     def test_btc_withdrawal_sends_whole_btc_amount_and_stable_idempotency_key(self):
         client = FystackClient("key", "secret", "workspace-id")
         wallet_id = "12345678-1234-1234-1234-123456789012"
