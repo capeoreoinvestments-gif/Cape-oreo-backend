@@ -1937,8 +1937,11 @@ class H(BaseHTTPRequestHandler):
                         except Exception: pass
                     return self._json(503, {"error": "Bitcoin ledger is not available; verify migration 202612240001"})
             if path == "/api/crypto/deposit-addresses" and method == "GET":
-                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
-                    return self._json(503, {"error": "Fystack crypto deposits are not active. Do not send funds to a saved address."})
+                # Address discovery is read-only from the customer's perspective:
+                # allow verified, owner-bound Hyper wallets to refresh their current
+                # Fystack addresses even while settlement is independently disabled.
+                # Never imply funds can be credited unless both controls are active.
+                _crypto_deposits_enabled = bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT)
                 _email = self._auth_email()
                 if not _email:
                     return self._json(401, {"error": "Login required"})
@@ -2203,16 +2206,17 @@ class H(BaseHTTPRequestHandler):
                     _base_units = _balance_by_asset.get(_key,0)
                     _item["balance_base_units"] = str(_base_units)
                     _item["balance"] = format(Decimal(_base_units) / (Decimal(10) ** _item["decimals"]), "f")
-                    _item["receiving_enabled"] = True
+                    _item["receiving_enabled"] = _crypto_deposits_enabled
+                    _item["address_available"] = True
                     _item["address_source"] = "fystack_production"
                 return self._json(200, {
                     "ok": True,
-                    "wallet_status": "receiving_enabled",
+                    "wallet_status": "receiving_enabled" if _crypto_deposits_enabled else "address_available",
                     "wallet_type": "standard",
                     "wallet_purpose": "user",
                     "provider_wallet_id": str(_binding["provider_wallet_id"]),
-                    "deposits_enabled": True,
-                    "settlement_enabled": True,
+                    "deposits_enabled": _crypto_deposits_enabled,
+                    "settlement_enabled": _crypto_deposits_enabled,
                     "addresses": _fresh_rows,
                     "warnings": _warnings[:10],
                     "refreshed_at": now_iso(),
