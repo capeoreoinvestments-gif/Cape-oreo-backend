@@ -33,6 +33,7 @@ Env vars (set on Render, never in frontend):
 import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math
 import psycopg
 from argon2 import PasswordHasher
+from fystack_client import FystackAPIError, FystackClient, FystackConfigurationError
 from fystack_webhooks import (
     FystackWebhookIdempotencyConflict, FystackWebhookPayloadError,
     store_verified_webhook, verify_fystack_webhook,
@@ -1277,6 +1278,61 @@ class H(BaseHTTPRequestHandler):
             # Root - friendly status for visiting backend URL directly (API-only, no homepage)
             if path == "/" and method == "GET":
                 return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})
+            # Owner-only Fystack workspace inventory. Read-only and deliberately
+            # excludes balances, assets, addresses, wallet labels, and credentials.
+            if path == "/api/owner/fystack/wallets" and method == "GET":
+                _owner_token = self.headers.get("X-Owner-Token", "")
+                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                try:
+                    _limit = int(query.get("limit", ["100"])[0])
+                    _offset = int(query.get("offset", ["0"])[0])
+                except (TypeError, ValueError):
+                    return self._json(400, {"error": "limit and offset must be whole numbers"})
+                if _limit < 1 or _limit > 100 or _offset < 0 or _offset > 100000:
+                    return self._json(400, {"error": "limit must be 1–100 and offset must be 0–100000"})
+                try:
+                    _fystack = FystackClient()
+                    _inventory = _fystack.list_workspace_wallets(limit=_limit, offset=_offset)
+                except FystackConfigurationError:
+                    return self._json(503, {"error": "Fystack Production credentials are not configured"})
+                except FystackAPIError:
+                    return self._json(503, {"error": "Fystack Production inventory is unavailable"})
+                except Exception:
+                    return self._json(503, {"error": "Fystack Production inventory is unavailable"})
+                if not isinstance(_inventory, list):
+                    return self._json(502, {"error": "Fystack returned an unexpected wallet inventory format"})
+                _safe_wallets = []
+                for _wallet in _inventory:
+                    if not isinstance(_wallet, dict):
+                        continue
+                    _wallet_id = _wallet.get("id")
+                    if not isinstance(_wallet_id, str) or not _wallet_id.strip() or len(_wallet_id) > 128:
+                        continue
+                    _safe = {
+                        "wallet_id": _wallet_id.strip(),
+                        "wallet_type": _wallet.get("wallet_type") if _wallet.get("wallet_type") in ("standard", "mpc") else None,
+                        "wallet_purpose": _wallet.get("wallet_purpose") if isinstance(_wallet.get("wallet_purpose"), str) else None,
+                        "ownership_verified": False,
+                    }
+                    # Provider-specific ownership identifiers are surfaced only
+                    # when the API actually supplies them; the documented list
+                    # schema does not currently guarantee either field.
+                    for _key in ("user_id", "principal_id"):
+                        _value = _wallet.get(_key)
+                        if isinstance(_value, str) and _value.strip() and len(_value) <= 128:
+                            _safe[_key] = _value.strip()
+                    _safe_wallets.append(_safe)
+                return self._json(200, {
+                    "ok": True,
+                    "workspace_id": os.environ.get("FYSTACK_WORKSPACE_ID", "").strip(),
+                    "limit": _limit,
+                    "offset": _offset,
+                    "count": len(_safe_wallets),
+                    "wallets": _safe_wallets,
+                    "note": "Inventory is read-only. Provider identifiers do not establish customer ownership; every wallet remains unverified until independently reconciled.",
+                })
             # Health
             if path == "/api/capabilities" and method == "GET":
                 return self._json(200, {"ok": True, "deposits_enabled": ENABLE_DEPOSITS, "withdrawals_enabled": ENABLE_WITHDRAWALS,

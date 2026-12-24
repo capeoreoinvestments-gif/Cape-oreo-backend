@@ -83,9 +83,15 @@ class FystackClient:
                 if len(raw) > 1_000_000:
                     raise FystackAPIError(response.status, "Fystack response exceeded size limit.")
                 parsed = json.loads(raw.decode("utf-8")) if raw else {}
-                if not isinstance(parsed, dict) or parsed.get("success") is False:
-                    raise FystackAPIError(response.status, "Fystack rejected the request.")
-                return parsed
+                # Fystack's workspace-wallet listing is documented as a top-level
+                # JSON array; object responses are used by create/address endpoints.
+                if isinstance(parsed, dict):
+                    if parsed.get("success") is False:
+                        raise FystackAPIError(response.status, "Fystack rejected the request.")
+                    return parsed
+                if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+                    return parsed
+                raise FystackAPIError(response.status, "Fystack returned an unexpected response format.")
         except urllib.error.HTTPError as exc:
             raise FystackAPIError(exc.code) from None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):

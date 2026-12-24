@@ -52,6 +52,40 @@ class FystackClientTests(unittest.TestCase):
             "GET", "/wallets/wallet-123/deposit-address?address_type=btc&asset_id=btc-asset-id"
         )
 
+
+
+    def test_workspace_inventory_accepts_documented_top_level_array(self):
+        client = FystackClient("key", "secret", "workspace-id")
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit):
+                return b'[{"id":"wallet-1","wallet_type":"standard","wallet_purpose":"user"}]'
+
+        with patch("fystack_client.urllib.request.urlopen", return_value=Response()):
+            result = client.list_workspace_wallets(limit=25, offset=0)
+
+        self.assertEqual(result, [{
+            "id": "wallet-1",
+            "wallet_type": "standard",
+            "wallet_purpose": "user",
+        }])
+
+    def test_workspace_inventory_rejects_malformed_array_items(self):
+        client = FystackClient("key", "secret", "workspace-id")
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, limit): return b'[{"id":"wallet-1"}, "invalid"]'
+
+        with patch("fystack_client.urllib.request.urlopen", return_value=Response()):
+            with self.assertRaises(Exception):
+                client.list_workspace_wallets()
+
     def test_workspace_wallet_inventory_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")
         with patch.object(client, "request", return_value={"success": True}) as request:

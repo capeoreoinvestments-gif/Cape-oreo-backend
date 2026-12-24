@@ -13,15 +13,16 @@ CREATE TABLE IF NOT EXISTS fystack_wallet_bindings (
     CHECK (ownership_status IN ('pending','verified','suspended','rejected')),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  UNIQUE (user_id, workspace_id, wallet_purpose)
+  UNIQUE (user_id, workspace_id, wallet_purpose),
+  UNIQUE (id, user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_fystack_wallet_user
   ON fystack_wallet_bindings(user_id, ownership_status);
 
 CREATE TABLE IF NOT EXISTS bitcoin_deposit_addresses (
   id TEXT PRIMARY KEY,
-  wallet_binding_id TEXT NOT NULL REFERENCES fystack_wallet_bindings(id) ON DELETE RESTRICT,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  wallet_binding_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
   network_code TEXT NOT NULL DEFAULT 'bitcoin-mainnet',
   provider_asset_id TEXT,
   address_type TEXT NOT NULL DEFAULT 'btc' CHECK (address_type = 'btc'),
@@ -30,10 +31,14 @@ CREATE TABLE IF NOT EXISTS bitcoin_deposit_addresses (
     CHECK (status IN ('pending','active','suspended')),
   created_at TEXT NOT NULL,
   UNIQUE (network_code, address),
-  UNIQUE (wallet_binding_id, provider_asset_id, address_type)
+  UNIQUE (wallet_binding_id, provider_asset_id, address_type),
+  FOREIGN KEY (wallet_binding_id, user_id)
+    REFERENCES fystack_wallet_bindings(id, user_id) ON DELETE RESTRICT
 );
 CREATE INDEX IF NOT EXISTS idx_btc_deposit_user
   ON bitcoin_deposit_addresses(user_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_btc_deposit_wallet_network_type
+  ON bitcoin_deposit_addresses(wallet_binding_id, network_code, address_type);
 
 CREATE TABLE IF NOT EXISTS fystack_webhook_inbox (
   id TEXT PRIMARY KEY,
