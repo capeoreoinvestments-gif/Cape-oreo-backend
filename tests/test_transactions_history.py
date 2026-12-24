@@ -42,6 +42,23 @@ class FakeDB:
                 "network": "TRC20", "status": "Pending", "payout_hash": "",
                 "created_at": "2026-12-18T12:00:00Z",
             }])
+        if "FROM users" in sql:
+            return Cursor([{"id": "internal-user-1"}])
+        if "FROM bitcoin_ledger_entries" in sql:
+            return Cursor([{
+                "id": "btc-1", "network_code": "BTC_MAINNET", "amount_sats": 1_250_000,
+                "entry_type": "credit", "tx_hash": "bc1providerdeposit",
+                "provider_transaction_id": "provider-btc-1",
+                "created_at": "2026-12-18T13:00:00Z",
+            }])
+        if "FROM crypto_ledger_entries" in sql:
+            return Cursor([{
+                "id": "usdc-1", "network_code": "ETHEREUM_MAINNET", "asset_symbol": "USDC",
+                "asset_decimals": 6, "amount_base_units": 1_234_567,
+                "entry_type": "credit", "tx_hash": "0xproviderusdc",
+                "provider_transaction_id": "provider-usdc-1",
+                "created_at": "2026-12-18T14:00:00Z",
+            }])
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     def close(self):
@@ -54,11 +71,25 @@ class TransactionHistoryTests(unittest.TestCase):
         with patch.object(backend, "get_db", return_value=db):
             rows = backend.list_account_transactions("MEMBER@example.com", 100)
 
-        self.assertEqual({row["id"] for row in rows}, {"led-1", "dep-pending", "wd-1"})
+        self.assertEqual(
+            {row["id"] for row in rows},
+            {"led-1", "dep-pending", "wd-1", "btc-1", "usdc-1"},
+        )
         self.assertEqual(next(row for row in rows if row["id"] == "led-1")["status"], "Completed")
         self.assertEqual(next(row for row in rows if row["id"] == "dep-pending")["status"], "Pending")
         self.assertEqual(next(row for row in rows if row["id"] == "wd-1")["type"], "Withdrawal")
-        self.assertTrue(all(params[0] == "member@example.com" for _, params in db.calls))
+        btc = next(row for row in rows if row["id"] == "btc-1")
+        self.assertEqual(btc["amount"], "+0.01250000 BTC")
+        self.assertEqual(btc["source"], "bitcoin_ledger")
+        self.assertEqual(btc["status"], "Completed")
+        usdc = next(row for row in rows if row["id"] == "usdc-1")
+        self.assertEqual(usdc["amount"], "+1.234567 USDC")
+        self.assertEqual(usdc["network"], "ETHEREUM_MAINNET")
+        self.assertEqual(usdc["source"], "crypto_asset_ledger")
+        self.assertEqual(usdc["baseUnits"], "1234567")
+        self.assertTrue(all(params[0] == "member@example.com" for _, params in db.calls[:4]))
+        self.assertEqual(db.calls[4][1], ("internal-user-1", 100))
+        self.assertEqual(db.calls[5][1], ("internal-user-1", 100))
         self.assertTrue(db.closed)
 
     def test_history_limit_is_clamped_and_output_does_not_include_account_email(self):
@@ -68,7 +99,9 @@ class TransactionHistoryTests(unittest.TestCase):
 
         self.assertLessEqual(len(rows), 200)
         self.assertTrue(all("email" not in row for row in rows))
-        self.assertTrue(all(params[-1] == 200 for _, params in db.calls))
+        limited_queries = [(sql, params) for sql, params in db.calls if "LIMIT ?" in sql]
+        self.assertTrue(limited_queries)
+        self.assertTrue(all(params[-1] == 200 for _, params in limited_queries))
 
     def test_transaction_endpoint_requires_a_signed_in_user(self):
         class Request:
