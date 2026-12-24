@@ -744,10 +744,68 @@ def compute_balances(email, db=None):
     except Exception:
         pending_wd = 0
     available = total - invested - pending_wd
+    # Include the provider-confirmed digital assets separately from the legacy USD
+    # account balance. These quantities are exact token/base-unit balances, not USD.
+    crypto_assets = []
+    try:
+        _user = db.execute(
+            "SELECT id FROM users WHERE LOWER(email)=? LIMIT 1",
+            (email,),
+        ).fetchone()
+        _user_id = str(_user["id"]) if _user else ""
+        if _user_id:
+            _crypto_rows = db.execute(
+                """SELECT e.network_code,e.asset_symbol,e.asset_decimals,
+                          COALESCE(MAX(a.asset_name),e.asset_symbol) AS asset_name,
+                          COALESCE(SUM(CASE WHEN e.entry_type='credit'
+                                            THEN e.amount_base_units
+                                            ELSE -e.amount_base_units END),0) AS balance_base_units
+                   FROM crypto_ledger_entries e
+                   LEFT JOIN fystack_deposit_addresses a
+                     ON a.wallet_binding_id=e.wallet_binding_id
+                    AND a.provider_asset_id=e.provider_asset_id
+                    AND a.network_code=e.network_code
+                   WHERE e.user_id=?
+                   GROUP BY e.network_code,e.asset_symbol,e.asset_decimals
+                   ORDER BY e.network_code,e.asset_symbol""",
+                (_user_id,),
+            ).fetchall()
+            for _asset in _crypto_rows:
+                _base_units = int(_asset["balance_base_units"] or 0)
+                _decimals = int(_asset["asset_decimals"])
+                _amount = Decimal(_base_units) / (Decimal(10) ** _decimals)
+                crypto_assets.append({
+                    "asset_name": str(_asset["asset_name"] or _asset["asset_symbol"]),
+                    "symbol": str(_asset["asset_symbol"]).upper(),
+                    "network_code": str(_asset["network_code"]),
+                    "decimals": _decimals,
+                    "balance_base_units": str(_base_units),
+                    "balance": format(_amount, "." + str(_decimals) + "f"),
+                })
+            _btc_row = db.execute(
+                """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
+                                             THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
+                   FROM bitcoin_ledger_entries WHERE user_id=?""",
+                (_user_id,),
+            ).fetchone()
+            _btc_sats = int(_btc_row["balance_sats"] or 0) if _btc_row else 0
+            crypto_assets.insert(0, {
+                "asset_name": "Bitcoin",
+                "symbol": "BTC",
+                "network_code": "BTC_MAINNET",
+                "decimals": 8,
+                "balance_base_units": str(_btc_sats),
+                "balance": format(Decimal(_btc_sats) / Decimal(100_000_000), ".8f"),
+            })
+    except Exception:
+        # Preserve legacy account sign-in/balance access if an optional digital
+        # asset projection is temporarily unavailable; provider ledger records
+        # remain untouched and are still visible via transaction history.
+        crypto_assets = []
     if own_db:
         try: db.close()
         except Exception: pass
-    return {"deposits_total": deposits, "pnl_total": pnl, "invested_total": invested, "total_balance": total, "available": available, "total": total, "deposits": deposits, "pnl": pnl, "invested": invested, "pending_withdrawals": pending_wd, "reserved": pending_wd}
+    return {"deposits_total": deposits, "pnl_total": pnl, "invested_total": invested, "total_balance": total, "available": available, "total": total, "deposits": deposits, "pnl": pnl, "invested": invested, "pending_withdrawals": pending_wd, "reserved": pending_wd, "crypto_assets": crypto_assets}
 
 def list_account_transactions(email, limit=100):
     """Return legacy, BTC and Fystack multi-asset movements for one customer."""
