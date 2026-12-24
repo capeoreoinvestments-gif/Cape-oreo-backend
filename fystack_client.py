@@ -235,18 +235,40 @@ class FystackClient:
             f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/asset/{urllib.parse.quote(asset_id, safe='')}",
         )
 
-    def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
+    def get_deposit_address(
+        self,
+        wallet_id: str,
+        asset_id: str | None = None,
+        address_type: str | None = None,
+    ):
+        """Retrieve a Production deposit address for a specific Fystack wallet asset.
+
+        Fystack supports btc, evm, tron and sol address families. The asset UUID
+        is always supplied for customer receiving so an address is tied to an
+        exact whitelisted asset/network rather than a guessed symbol.
+        """
+        uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
         wallet_id = str(wallet_id or "").strip()
-        if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", wallet_id):
+        if not re.fullmatch(uuid_pattern, wallet_id):
             raise ValueError("Invalid Fystack wallet UUID.")
-        query = {"address_type": "btc"}
+        query = {}
         if asset_id:
             asset_id = str(asset_id).strip()
-            if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", asset_id):
+            if not re.fullmatch(uuid_pattern, asset_id):
                 raise ValueError("Invalid Fystack asset UUID.")
             query["asset_id"] = asset_id
+        if address_type:
+            address_type = str(address_type).strip().lower()
+            if address_type not in ("btc", "evm", "tron", "sol"):
+                raise ValueError("Unsupported Fystack deposit address type.")
+            query["address_type"] = address_type
         suffix = urllib.parse.urlencode(query)
-        return self.request("GET", f"/wallets/{wallet_id}/deposit-address?{suffix}")
+        path = f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/deposit-address"
+        return self.request("GET", path + ("?" + suffix if suffix else ""))
+
+    def get_btc_deposit_address(self, wallet_id: str, asset_id: str | None = None):
+        """Compatibility wrapper retained for the existing BTC integration."""
+        return self.get_deposit_address(wallet_id, asset_id, "btc")
 
 
     def request_btc_withdrawal(
