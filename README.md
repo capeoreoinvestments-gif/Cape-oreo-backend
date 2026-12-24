@@ -35,8 +35,7 @@ Set `DATABASE_URL`, `JWT_SECRET`, `OWNER_PASSCODE`, and email-provider credentia
 
 Keep `ENABLE_DEPOSITS=false` and `ENABLE_WITHDRAWALS=false` until compliant provider integrations, settlement verification, and operational controls are in place. Trading, custody, asset transfers, and identity verification are not enabled by this service.
 
-
-## Fystack Bitcoin integration (foundation; not yet activated)
+## Fystack customer Hyper wallets, MPC treasury and Bitcoin
 
 The Fystack adapter is Production-only and keeps all provider credentials server-side. Configure these Render secrets only after confirming the correct Fystack Production workspace and API key:
 
@@ -44,8 +43,15 @@ The Fystack adapter is Production-only and keeps all provider credentials server
 - `FYSTACK_API_SECRET`
 - `FYSTACK_WORKSPACE_ID`
 - `FYSTACK_WEBHOOK_PUBLIC_KEY` (the workspace webhook Ed25519 public key, not the API secret)
+- FYSTACK_BTC_SWEEP_TASK_ID (optional; an existing Fystack sweep task to consolidate customer Hyper-wallet funds into the MPC treasury vault)
 
 The API client signs the exact request body using Fystack's HMAC-SHA256 format. Its canonical path includes the `/api/v1` prefix, is URL-decoded and excludes query parameters; the actual request URL retains the query string.
+
+### Wallet architecture
+
+Keep the existing Fystack mpc/general wallet as the Cape Oreo treasury vault. Do not bind it to a customer or replace it. Customer deposits use separate Hyper wallets (standard/user), one per verified Cape Oreo customer. Fystack hides user-purpose wallets from its normal portal list; the authenticated workspace API remains the inventory source.
+
+When FYSTACK_BTC_SWEEP_TASK_ID is configured, new Hyper wallets attach that existing task so Fystack can consolidate funds to the configured MPC treasury destination. Without it, wallet and address provisioning still works but automatic treasury sweeping is not configured. Do not assume or create a sweep task without its real provider ID and destination policy.
 
 ### Owner-only Fystack operations
 
@@ -54,6 +60,7 @@ All owner endpoints require the current signed owner session in the `X-Owner-Tok
 - `GET /api/owner/fystack/bitcoin-config` reads the provider network and asset catalogs and selects only one `BTC_MAINNET` network and one whitelisted native BTC asset. UUIDs are discovered from Fystack rather than hard-coded.
 - `GET /api/owner/fystack/webhook-key-status` retrieves Fystack's workspace Ed25519 public key and compares it with the Render secret. It reports match/mismatch but never returns either key.
 - `POST /api/owner/fystack/bitcoin-addresses/assign` binds an existing email-verified Cape Oreo account to an existing clean Fystack `standard/user` wallet after owner attestation. The JSON body requires `ownerToken`, `customer_email`, `provider_wallet_id`, `wallet_unused_confirmed=true` and `ownership_verification_reference`. It refuses non-zero balances, reported existing assets, non-mainnet or checksum-invalid addresses, and ambiguous network/asset matches. Provider user IDs are never treated as internal customer IDs.
+- POST /api/owner/fystack/bitcoin-wallets/provision creates or resumes one dedicated Hyper standard/user wallet for an active, email-verified Cape Oreo customer, obtains its Bitcoin Mainnet deposit address, and records the owner-provided verification reference. A PostgreSQL advisory lock, deterministic provider wallet name and persistent provisioning record prevent duplicate wallet creation after retries. The owner request requires customer_email, ownership_verification_reference and customer_relationship_confirmed=true. Existing customer bindings are returned instead of creating replacements.
 - `GET /api/bitcoin/deposit-address` is the customer-facing address lookup, disabled unless both `ENABLE_FYSTACK_BTC_DEPOSITS=true` and `ENABLE_FYSTACK_BTC_SETTLEMENT=true`.
 - `GET /api/owner/fystack/wallets?limit=100&offset=0` reads the paginated workspace wallet inventory. The response omits wallet labels, balances, asset holdings and addresses. It reports provider `user_id` or principal identifiers only when Fystack supplies them. The response reports `unbound`, `pending`, `verified`, `suspended` or `rejected` from the durable wallet-binding table; a provider identifier alone never establishes customer ownership.
 - `GET /api/owner/fystack/transactions?direction=in&status=pending&status=confirmed&status=failed&limit=100&offset=0&date_from=YYYY-MM-DD` reads workspace transaction evidence. The Fystack API key needs the `view_transaction` permission. The response omits sender and recipient addresses and wallet labels. Use provider transaction IDs, wallet IDs, hashes, asset/network identifiers, amounts and confirmation status for reconciliation; do not use these records alone to credit an account.
@@ -69,7 +76,6 @@ The transaction endpoint defaults to the preceding seven UTC days, uses a bounde
 Configure Fystack to send workspace webhooks to `POST /api/webhooks/fystack`. The receiver verifies the Ed25519 signature over Fystack's canonicalized JSON using `FYSTACK_WEBHOOK_PUBLIC_KEY`, checks that `x-webhook-event` matches the signed event body, and persists verified events in the idempotent inbox.
 
 Deposit webhook deduplication uses the provider's `payload.idempotency_key`. Reuse of an idempotency key with different content is rejected. The receiver always verifies and records minimized events first. When both BTC deposit and settlement switches are enabled, a `deposit.confirmed` event is additionally matched to the exact verified wallet/address/asset/network and credited to a separate satoshi ledger with provider-event, provider-transaction and tx-hash idempotency. A pending, unmatched, unconfirmed or inconsistent event cannot credit a balance. It does not create customer wallets, assign ownership, sign transactions or broadcast funds.
-
 
 ### BTC withdrawal workflow
 
@@ -87,12 +93,11 @@ The API client contains a Fystack request-withdrawal method with a stable UUID X
 
 ### Migration and activation gates
 
-Migration `supabase/migrations/202612240001_fystack_bitcoin_wallets.sql` is additive but must be reviewed against the live PostgreSQL schema and applied only after a verified backup and rollback plan. It has not been applied to production by this change.
+The additive migrations 202612240001_fystack_bitcoin_wallets.sql and 202612240002_fystack_customer_wallet_provisioning.sql are applied automatically during backend startup. Customer deposit, settlement and withdrawal switches remain OFF independently of schema provisioning.
 
-No authenticated Production inventory or key comparison has been executed yet. No provider wallet has been created or assigned by this deployment work, and no live customer address has been issued. The owner assignment endpoint is code-only until the migration is applied and a human completes the documented verification workflow. No Fystack withdrawal has been submitted from this application. Internal owner approval and read-only provider linking/status reconciliation are implemented; provider submission remains a separately controlled action. Settlement and customer-facing BTC features remain disabled.
+Production API authentication, Bitcoin Mainnet/RPC, webhook-key comparison, provider inventory and webhook inbox have been verified through the owner portal. The existing MPC/general wallet is retained as treasury and is not a customer deposit wallet. Customer Hyper wallets are provisioned individually through the owner endpoint after email verification and an explicit ownership evidence reference. No withdrawal is submitted automatically. Settlement and customer-facing BTC features remain disabled until treasury sweep configuration and operational reconciliation are complete.
 
 Keep `ENABLE_DEPOSITS=false` and `ENABLE_WITHDRAWALS=false`. Do not turn either flag on until Production authentication and webhook verification are confirmed, every customer wallet has a verified ownership link, Bitcoin deposit confirmations are reconciled idempotently to the ledger, withdrawal approvals are bound to immutable transaction details, and backup/restore and operational controls have been reviewed.
-
 
 ### Separate Bitcoin ledger and withdrawals
 
@@ -117,4 +122,4 @@ All money movement switches remain false in the Render blueprint:
 - `ENABLE_DEPOSITS=false`
 - `ENABLE_WITHDRAWALS=false`
 
-The migration has not been applied to production, and no live provider inventory, key comparison, customer wallet assignment or deposit/withdrawal has been performed. Take a verifiable PostgreSQL backup, inspect/reconcile the current live schema, apply the migration, configure the Fystack production secrets, verify the webhook key match and authenticated provider inventory, and complete an independent custody/security review before enabling any BTC feature switch.
+The additive wallet and provisioning migrations are applied automatically at startup. Authenticated provider inventory, Bitcoin Mainnet/RPC discovery, webhook-key matching and webhook-inbox access have been confirmed. Keep the existing MPC/general wallet as treasury and provision one Hyper/user wallet per verified customer. Configure FYSTACK_BTC_SWEEP_TASK_ID only after a real sweep task has been set to the correct MPC treasury destination. All deposit, settlement and withdrawal switches remain false.
