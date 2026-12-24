@@ -69,7 +69,8 @@ class MultiChainDB:
 
 
 class MultiChainFystack:
-    def __init__(self):
+    def __init__(self, *args, **kwargs):
+        self.timeout = kwargs.get("timeout")
         self.asset_attach_calls = []
         self.address_calls = []
         self.networks = [
@@ -98,6 +99,10 @@ class MultiChainFystack:
                  "name": "Non-whitelisted token", "network_id": ETH_NETWORK_ID,
                  "is_native": False, "is_whitelisted": False, "address_type": "evm",
                  "decimals": 18, "address": "0x" + "c" * 40},
+                {"id": "b2345678-1234-1234-1234-123456789012", "symbol": "XYZ",
+                 "name": "Other whitelisted token", "network_id": ETH_NETWORK_ID,
+                 "is_native": False, "is_whitelisted": True, "address_type": "evm",
+                 "decimals": 18, "address": "0x" + "d" * 40},
             ],
             SOL_NETWORK_ID: [{"id": SOL_ASSET_ID, "symbol": "SOL", "name": "Solana",
                               "network_id": SOL_NETWORK_ID, "is_native": True,
@@ -156,17 +161,19 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
                 with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
                     with patch.object(backend, "_email_is_verified", return_value=True):
-                        with patch.object(backend, "FystackClient", return_value=provider):
+                        with patch.object(backend, "FystackClient", return_value=provider) as client_factory:
                             with patch.object(backend, "get_db", side_effect=[lookup_db, persist_db]):
                                 result = backend.H._route(request, "GET")
 
         self.assertEqual(result[0], 200)
+        client_factory.assert_called_once_with(timeout=8.0)
         self.assertTrue(result[1]["deposits_enabled"])
         addresses = result[1]["addresses"]
         self.assertEqual({item["symbol"] for item in addresses}, {"BTC", "ETH", "USDC", "SOL", "TRX"})
         self.assertEqual(len(addresses), 5)
         self.assertEqual(len(provider.asset_attach_calls), 5)
         self.assertEqual(len(provider.address_calls), 5)
+        self.assertNotIn((WALLET_ID, "b2345678-1234-1234-1234-123456789012"), provider.asset_attach_calls)
         self.assertEqual({call[0] for call in provider.address_calls}, {WALLET_ID})
         self.assertTrue(all(item["receiving_enabled"] for item in addresses))
         self.assertTrue(all(item["address_source"] == "fystack_production" for item in addresses))
