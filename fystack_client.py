@@ -252,16 +252,16 @@ class FystackClient:
         if not re.fullmatch(uuid_pattern, wallet_id):
             raise ValueError("Invalid Fystack wallet UUID.")
         query = {}
-        if asset_id:
-            asset_id = str(asset_id).strip()
-            if not re.fullmatch(uuid_pattern, asset_id):
-                raise ValueError("Invalid Fystack asset UUID.")
-            query["asset_id"] = asset_id
         if address_type:
             address_type = str(address_type).strip().lower()
             if address_type not in ("btc", "evm", "tron", "sol"):
                 raise ValueError("Unsupported Fystack deposit address type.")
             query["address_type"] = address_type
+        if asset_id:
+            asset_id = str(asset_id).strip()
+            if not re.fullmatch(uuid_pattern, asset_id):
+                raise ValueError("Invalid Fystack asset UUID.")
+            query["asset_id"] = asset_id
         suffix = urllib.parse.urlencode(query)
         path = f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/deposit-address"
         return self.request("GET", path + ("?" + suffix if suffix else ""))
