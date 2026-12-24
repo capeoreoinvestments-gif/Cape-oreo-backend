@@ -2584,14 +2584,13 @@ class H(BaseHTTPRequestHandler):
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(_provider_wallet_id or "")):
                         return self._json(202, {"ok": True, "status": "creating", "message": "Fystack customer wallet is not ready yet. Refresh shortly; the provisioning record prevents duplicates."})
 
-                    if _creation_status_from_create == "success":
-                        # Fystack documents Hyper/standard wallets as immediately ready.
-                        # Use the successful create response rather than adding an unnecessary provider round trip.
-                        _creation = {"wallet_id": _provider_wallet_id, "status": "success"}
-                    else:
-                        _stage = "wallet_creation_status"
-                        _creation = _client.get_wallet_creation_status(_provider_wallet_id)
-                    _creation_status = str((_creation or {}).get("status", "")).lower()
+                    # Fystack documents standard/Hyper wallets as immediately ready.
+                    # The creation-status route is for asynchronous wallet types; Fystack
+                    # can return 404 for Hyper wallet IDs, including on a retry after the
+                    # wallet ID has already been persisted. Never gate Hyper address
+                    # issuance on that unnecessary endpoint.
+                    _creation = {"wallet_id": _provider_wallet_id, "status": "success"}
+                    _creation_status = "success"
                     if _creation_status == "error":
                         _db.execute(
                             "UPDATE fystack_wallet_provisioning SET status='failed',last_error_code='provider_creation_failed',updated_at=? WHERE id=?",
