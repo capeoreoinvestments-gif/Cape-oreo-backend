@@ -503,6 +503,16 @@ def init_db():
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
     db.commit()
+    # Apply the additive Fystack Bitcoin foundation migration at startup.
+    # All objects are IF NOT EXISTS / ADD COLUMN IF NOT EXISTS and the
+    # transaction is explicit; feature switches remain independently OFF.
+    _fystack_migration = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "supabase", "migrations", "202612240001_fystack_bitcoin_wallets.sql",
+    )
+    if os.path.isfile(_fystack_migration):
+        with open(_fystack_migration, "r", encoding="utf-8") as _migration_file:
+            db.executescript(_migration_file.read())
     # Seed plans + legal once (idempotent)
     try:
         _pc = db.execute("SELECT COUNT(*) c FROM plans").fetchone()["c"]
