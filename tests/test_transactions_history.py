@@ -13,6 +13,9 @@ class Cursor:
     def fetchall(self):
         return self.rows
 
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
 
 class FakeDB:
     def __init__(self):
@@ -102,6 +105,46 @@ class TransactionHistoryTests(unittest.TestCase):
         limited_queries = [(sql, params) for sql, params in db.calls if "LIMIT ?" in sql]
         self.assertTrue(limited_queries)
         self.assertTrue(all(params[-1] == 200 for _, params in limited_queries))
+
+    def test_account_summary_includes_exact_crypto_asset_units_separately_from_usd(self):
+        class BalanceDB:
+            def __init__(self):
+                self.closed = False
+
+            def execute(self, sql, params=()):
+                if "FROM ledger_entries" in sql:
+                    return Cursor([])
+                if "FROM withdrawals" in sql:
+                    return Cursor([{"s": 0}])
+                if "SELECT id FROM users" in sql:
+                    return Cursor([{"id": "internal-user-1"}])
+                if "FROM crypto_ledger_entries" in sql:
+                    return Cursor([{
+                        "network_code": "ETHEREUM_MAINNET",
+                        "asset_symbol": "USDC",
+                        "asset_decimals": 6,
+                        "asset_name": "USD Coin",
+                        "balance_base_units": 1234567,
+                    }])
+                if "FROM bitcoin_ledger_entries" in sql:
+                    return Cursor([{"balance_sats": 1250000}])
+                raise AssertionError("Unexpected balance SQL: " + sql)
+
+            def close(self):
+                self.closed = True
+
+        db = BalanceDB()
+        with patch.object(backend, "get_db", return_value=db):
+            balances = backend.compute_balances("member@example.com")
+
+        self.assertEqual(balances["total_balance"], 0)
+        self.assertEqual(balances["crypto_assets"][0]["symbol"], "BTC")
+        self.assertEqual(balances["crypto_assets"][0]["balance"], "0.01250000")
+        usdc = next(asset for asset in balances["crypto_assets"] if asset["symbol"] == "USDC")
+        self.assertEqual(usdc["balance_base_units"], "1234567")
+        self.assertEqual(usdc["balance"], "1.234567")
+        self.assertEqual(usdc["network_code"], "ETHEREUM_MAINNET")
+        self.assertTrue(db.closed)
 
     def test_transaction_endpoint_requires_a_signed_in_user(self):
         class Request:
