@@ -170,7 +170,7 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
         self.assertEqual({call[0] for call in provider.address_calls}, {WALLET_ID})
         self.assertTrue(all(item["receiving_enabled"] for item in addresses))
         self.assertTrue(all(item["address_source"] == "fystack_production" for item in addresses))
-        self.assertEqual(len(persist_db.saved), 4)
+        self.assertEqual(len(persist_db.saved), 5)
         self.assertEqual(persist_db.commits, 1)
         self.assertTrue(lookup_db.closed)
         self.assertTrue(persist_db.closed)
