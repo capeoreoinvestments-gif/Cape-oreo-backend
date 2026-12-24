@@ -2186,7 +2186,7 @@ class H(BaseHTTPRequestHandler):
                         return self._json(409, {"error": "The local withdrawal must be owner-approved before linking a provider request"})
                     if _row["provider_withdrawal_id"] and _row["provider_withdrawal_id"] != _provider_id:
                         return self._json(409, {"error": "A different Fystack withdrawal is already linked to this request"})
-                    _execution_wallet_id = str(_row["provider_execution_wallet_id"] or _row["provider_wallet_id"])
+                    _execution_wallet_id = str(_row.get("provider_execution_wallet_id") or _row["provider_wallet_id"])
                     _provider = FystackClient().get_withdrawal_status(
                         _execution_wallet_id, _provider_id
                     )
@@ -2261,7 +2261,7 @@ class H(BaseHTTPRequestHandler):
                     if not _row["provider_withdrawal_id"]:
                         return self._json(409, {"error": "A Fystack withdrawal must be linked before status reconciliation"})
                     _client = FystackClient()
-                    _execution_wallet_id = str(_row["provider_execution_wallet_id"] or _row["provider_wallet_id"])
+                    _execution_wallet_id = str(_row.get("provider_execution_wallet_id") or _row["provider_wallet_id"])
                     _provider = _client.get_withdrawal_status(
                         _execution_wallet_id, _row["provider_withdrawal_id"]
                     )
