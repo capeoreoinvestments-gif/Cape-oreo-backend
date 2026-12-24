@@ -512,6 +512,7 @@ def init_db():
     for _migration_name in (
         "202612240001_fystack_bitcoin_wallets.sql",
         "202612240002_fystack_customer_wallet_provisioning.sql",
+        "202612240003_active_customer_referral_codes.sql",
     ):
         _fystack_migration = os.path.join(_fystack_migration_dir, _migration_name)
         if os.path.isfile(_fystack_migration):
@@ -2311,16 +2312,71 @@ class H(BaseHTTPRequestHandler):
                         except Exception: pass
                     return self._json(503, {"error": "Bitcoin withdrawal rejection could not be recorded"})
 
+            if path == "/api/owner/fystack/customer-referral-code" and method == "GET":
+                _owner_token = self.headers.get("X-Owner-Token", "")
+                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _email = str(query.get("email", [""])[0] or "").strip().lower()
+                if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", _email):
+                    return self._json(400, {"error": "Enter the customer's account email."})
+                _db = get_db()
+                try:
+                    _user = _db.execute(
+                        "SELECT id,email,referral_code,status,email_verified FROM users WHERE LOWER(email)=?",
+                        (_email,),
+                    ).fetchone()
+                    if not _user:
+                        return self._json(404, {"error": "No Cape Oreo account matches that email."})
+                    if _user["status"] != "Success" or not bool(_user["email_verified"]):
+                        return self._json(409, {"error": "The customer account must be active and email-verified before wallet ownership can be matched."})
+                    _code = str(_user["referral_code"] or "").strip().upper()
+                    if not _code:
+                        for _attempt in range(5):
+                            _candidate = "CAPE-" + secrets.token_hex(8).upper()
+                            _collision = _db.execute(
+                                "SELECT id FROM users WHERE UPPER(referral_code)=?",
+                                (_candidate,),
+                            ).fetchone()
+                            if not _collision:
+                                _code = _candidate
+                                _db.execute(
+                                    "UPDATE users SET referral_code=?,updated_at=? WHERE id=? AND (referral_code IS NULL OR BTRIM(referral_code)='')",
+                                    (_code,now_iso(),_user["id"]),
+                                )
+                                _db.commit()
+                                break
+                        if not _code:
+                            return self._json(503, {"error": "A unique customer referral code could not be issued. Retry the account lookup."})
+                    _matches = _db.execute(
+                        "SELECT COUNT(*) c FROM users WHERE UPPER(referral_code)=?",
+                        (_code,),
+                    ).fetchone()["c"]
+                    if int(_matches or 0) != 1:
+                        return self._json(409, {"error": "This referral code is not unique. Refresh the customer's code before provisioning."})
+                    return self._json(200, {
+                        "ok": True,
+                        "customer_email": _user["email"],
+                        "customer_referral_code": _code,
+                        "code_status": "active",
+                        "account_status": _user["status"],
+                        "email_verified": True,
+                        "ownership_match_ready": True,
+                        "referral_rewards_active": False,
+                    })
+                finally:
+                    _db.close()
+
             if path == "/api/owner/fystack/bitcoin-wallets/provision" and method == "POST":
                 _owner_ok, _owner_error = self._require_owner(body)
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 _email = str(body.get("customer_email", "") or "").strip().lower()
-                _proof = str(body.get("ownership_verification_reference", "") or "").strip()
+                _customer_code = str(body.get("customer_referral_code", "") or "").strip().upper()
                 if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", _email):
                     return self._json(400, {"error": "A valid, verified customer email is required."})
-                if len(_proof) < 5 or len(_proof) > 500:
-                    return self._json(400, {"error": "Provide the customer verification record reference."})
+                if not re.fullmatch(r"CAPE-[0-9A-F]{8,32}", _customer_code):
+                    return self._json(400, {"error": "Load the customer's own active referral code before provisioning."})
                 if body.get("customer_relationship_confirmed") is not True:
                     return self._json(400, {"error": "Confirm that the customer identity and account relationship have been verified."})
 
@@ -2333,13 +2389,28 @@ class H(BaseHTTPRequestHandler):
                         return self._json(503, {"error": "Fystack Production workspace is not configured."})
                     _db = get_db()
                     _user = _db.execute(
-                        "SELECT id,email FROM users WHERE LOWER(email)=? AND email_verified=1 AND status='Success'",
+                        """SELECT id,email,referral_code FROM users
+                           WHERE LOWER(email)=? AND email_verified=1 AND status='Success'""",
                         (_email,),
                     ).fetchone()
                     if not _user:
                         _db.close(); _db = None
                         return self._json(404, {"error": "No active, email-verified Cape Oreo customer matches that email."})
+                    if str(_user["referral_code"] or "").strip().upper() != _customer_code:
+                        _db.close(); _db = None
+                        return self._json(409, {"error": "The referral code must belong to this exact customer account. Load the customer's code again."})
+                    _code_count = _db.execute(
+                        "SELECT COUNT(*) c FROM users WHERE UPPER(referral_code)=?",
+                        (_customer_code,),
+                    ).fetchone()["c"]
+                    if int(_code_count or 0) != 1:
+                        _db.close(); _db = None
+                        return self._json(409, {"error": "The customer referral code is not unique. Refresh the code before provisioning."})
                     _user_id = str(_user["id"])
+                    _proof_digest = hashlib.sha256(
+                        ("cape-oreo-customer-referral:" + _workspace + ":" + _user_id + ":" + _customer_code).encode("utf-8")
+                    ).hexdigest()[:24].upper()
+                    _proof = "CO-REF-MATCH-" + _proof_digest
                     _lock_key = "cape-fystack-customer-wallet:" + _workspace + ":" + _user_id
                     _db.execute("SELECT pg_advisory_lock(hashtext(?))", (_lock_key,))
                     _db.commit()
@@ -2575,6 +2646,8 @@ class H(BaseHTTPRequestHandler):
                             "provider_network_id":_network["id"],
                             "provider_asset_id":_asset["id"],
                             "ownership_verification_reference":_proof,
+                            "ownership_reference_type":"customer_own_referral_code_match",
+                            "customer_referral_code_fingerprint":hashlib.sha256(_customer_code.encode("utf-8")).hexdigest()[:16],
                             "sweep_task_attached":bool(_sweep_task_id),
                         },separators=(",",":")),
                         self._ip(),
