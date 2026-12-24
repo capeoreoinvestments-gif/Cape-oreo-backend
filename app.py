@@ -1975,8 +1975,8 @@ class H(BaseHTTPRequestHandler):
                         except Exception: pass
                     return self._json(503, {"error": "Customer Hyper wallet could not be loaded."})
 
-                # Supported production mainnets and their native asset/address families.
-                # Token assets are not hard-coded: Fystack's own whitelist is the source of truth.
+                # Supported production mainnets. Fystack remains the source of
+                # truth for provider network IDs and each supported token's contract.
                 _network_searches = {
                     "Bitcoin": "BTC_MAINNET",
                     "Ethereum": "ETHEREUM_MAINNET",
@@ -1985,24 +1985,6 @@ class H(BaseHTTPRequestHandler):
                     "BNB": "BSC_MAINNET",
                     "Solana": "SOL_MAINNET",
                     "Tron": "TRON_MAINNET",
-                }
-                _native_symbols = {
-                    "BTC_MAINNET": "BTC",
-                    "ETHEREUM_MAINNET": "ETH",
-                    "BASE_MAINNET": "ETH",
-                    "POLYGON_MAINNET": "POL",
-                    "BSC_MAINNET": "BNB",
-                    "SOL_MAINNET": "SOL",
-                    "TRON_MAINNET": "TRX",
-                }
-                _address_types = {
-                    "BTC_MAINNET": "btc",
-                    "ETHEREUM_MAINNET": "evm",
-                    "BASE_MAINNET": "evm",
-                    "POLYGON_MAINNET": "evm",
-                    "BSC_MAINNET": "evm",
-                    "SOL_MAINNET": "sol",
-                    "TRON_MAINNET": "tron",
                 }
                 from concurrent.futures import ThreadPoolExecutor
 
