@@ -445,3 +445,191 @@ def settle_confirmed_btc_deposit(db, workspace_id: str, payload: dict[str, Any])
         "amount_sats": amount_sats,
         "ledger_entry_id": ledger_id if cursor.rowcount == 1 else None,
     }
+
+
+def settle_confirmed_multichain_deposit(db, workspace_id: str, payload: dict[str, Any]):
+    """Settle one provider-confirmed non-BTC deposit against its exact Hyper address.
+
+    BTC deliberately remains on the existing satoshi ledger. This path handles
+    EVM, Tron and Solana assets using integer base units and provider/asset/
+    network/address matching inside one PostgreSQL transaction.
+    """
+    workspace = str(workspace_id or "").strip()
+    if not isinstance(payload, dict) or payload.get("event") != "deposit.confirmed":
+        return {"settled": False, "duplicate": False, "reason": "Only deposit.confirmed events can settle."}
+    _, resource_id, idempotency_key = _event_identity(payload, "deposit.confirmed", workspace)
+    data = payload.get("payload") or {}
+    if str(data.get("status", "")).lower() != "confirmed":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction status is not confirmed.")
+    if str(data.get("direction", "")).lower() != "in":
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction is not an incoming deposit.")
+
+    wallet = data.get("wallet") if isinstance(data.get("wallet"), dict) else {}
+    asset = data.get("asset") if isinstance(data.get("asset"), dict) else {}
+    network = data.get("network") if isinstance(data.get("network"), dict) else {}
+    wallet_id = str(data.get("wallet_id") or wallet.get("id") or "").strip()
+    provider_user_id = str(data.get("user_id") or wallet.get("user_id") or "").strip()
+    asset_id = str(data.get("asset_id") or asset.get("id") or "").strip()
+    network_id = str(data.get("network_id") or asset.get("network_id") or network.get("id") or "").strip()
+    to_address = str(data.get("to_address") or data.get("recipient_address") or "").strip()
+    tx_hash_raw = str(data.get("tx_hash") or "").strip()
+    provider_tx_id = str(data.get("id") or resource_id).strip()
+    block_height = data.get("block_number")
+
+    uuid_pattern = re.compile(
+        r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    )
+    if not wallet_id or not uuid_pattern.fullmatch(wallet_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook wallet ID is missing or invalid.")
+    if not uuid_pattern.fullmatch(asset_id) or not uuid_pattern.fullmatch(network_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook asset or network ID is missing or invalid.")
+    if not to_address or len(to_address) > 256:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook destination address is missing or invalid.")
+    if not tx_hash_raw or len(tx_hash_raw) > 256:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Webhook transaction hash is missing or invalid.")
+    if not provider_tx_id or provider_tx_id != resource_id:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider transaction ID does not match webhook resource ID.")
+    if block_height is not None and (
+        not isinstance(block_height, int) or isinstance(block_height, bool) or block_height <= 0
+    ):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider confirmation height is invalid.")
+
+    asset_symbol = str(asset.get("symbol") or "").strip().upper()
+    if not asset_symbol:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider asset symbol is missing.")
+    try:
+        provider_decimals = int(asset.get("decimals")) if asset.get("decimals") is not None else None
+    except (TypeError, ValueError):
+        provider_decimals = None
+    if provider_decimals is not None and not (0 <= provider_decimals <= 36):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Provider asset precision is invalid.")
+
+    rows = db.execute(
+        """SELECT a.id AS address_id, a.wallet_binding_id, a.user_id,
+                  a.network_code, a.provider_network_id, a.provider_asset_id,
+                  a.asset_symbol, a.asset_decimals, a.address_type, a.address,
+                  b.provider_user_id
+           FROM fystack_deposit_addresses a
+           JOIN fystack_wallet_bindings b
+             ON b.id=a.wallet_binding_id AND b.user_id=a.user_id
+           WHERE a.workspace_id=? AND b.workspace_id=? AND b.provider_wallet_id=?
+             AND b.ownership_status='verified' AND a.status='active'
+             AND a.provider_asset_id=? AND a.provider_network_id=?""",
+        (workspace, workspace, wallet_id, asset_id, network_id),
+    ).fetchall()
+
+    matched = []
+    for row in rows:
+        saved_address = str(row["address"] or "").strip()
+        address_type = str(row["address_type"] or "").lower()
+        address_matches = (
+            saved_address.lower() == to_address.lower()
+            if address_type == "evm"
+            else saved_address == to_address
+        )
+        if (
+            address_matches
+            and str(row["asset_symbol"]).upper() == asset_symbol
+            and (provider_decimals is None or int(row["asset_decimals"]) == provider_decimals)
+        ):
+            matched.append(row)
+    if len(matched) != 1:
+        return _mark_inbox_ignored(
+            db, workspace, idempotency_key,
+            "No unique verified customer address matches this confirmed asset and network deposit.",
+        )
+
+    binding = matched[0]
+    bound_provider_user = str(binding["provider_user_id"] or "").strip()
+    if bound_provider_user and (not provider_user_id or bound_provider_user != provider_user_id):
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Fystack provider user ID does not match the verified wallet binding.")
+
+    decimals = int(binding["asset_decimals"])
+    try:
+        amount = Decimal(str(data.get("amount")))
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("amount")
+        base_units = amount * (Decimal(10) ** decimals)
+        if base_units != base_units.to_integral_value():
+            raise ValueError("precision")
+        amount_base_units = int(base_units)
+        if amount_base_units <= 0 or len(str(amount_base_units)) > 78:
+            raise ValueError("range")
+    except Exception:
+        return _mark_inbox_ignored(db, workspace, idempotency_key, "Deposit amount is invalid or exceeds the asset's decimal precision.")
+
+    if provider_user_id and not bound_provider_user:
+        db.execute(
+            """UPDATE fystack_wallet_bindings SET provider_user_id=?, updated_at=?
+               WHERE id=? AND (provider_user_id IS NULL OR provider_user_id='')""",
+            (provider_user_id, datetime.now(timezone.utc).isoformat(), binding["wallet_binding_id"]),
+        )
+
+    tx_hash = tx_hash_raw.lower() if str(binding["address_type"]).lower() == "evm" else tx_hash_raw
+    now = datetime.now(timezone.utc).isoformat()
+    ledger_id = "crypto-led-" + secrets.token_hex(12)
+    cursor = db.execute(
+        """INSERT INTO crypto_ledger_entries
+           (id,user_id,wallet_binding_id,provider_workspace_id,provider_transaction_id,
+            provider_event_key,provider_asset_id,provider_network_id,network_code,
+            asset_symbol,asset_decimals,tx_hash,amount_base_units,entry_type,
+            block_height,created_at,created_by)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'credit',?,?, 'fystack_webhook')
+           ON CONFLICT DO NOTHING""",
+        (
+            ledger_id, binding["user_id"], binding["wallet_binding_id"], workspace,
+            provider_tx_id, idempotency_key, asset_id, network_id, binding["network_code"],
+            asset_symbol, decimals, tx_hash, amount_base_units, block_height, now,
+        ),
+    )
+    if cursor.rowcount == 0:
+        existing = db.execute(
+            """SELECT user_id,wallet_binding_id,provider_transaction_id,provider_event_key,
+                      provider_asset_id,provider_network_id,amount_base_units,tx_hash
+               FROM crypto_ledger_entries
+               WHERE provider_workspace_id=? AND
+                 (provider_transaction_id=? OR provider_event_key=? OR
+                  (network_code=? AND wallet_binding_id=? AND provider_asset_id=? AND tx_hash=? AND entry_type='credit'))
+               LIMIT 1""",
+            (
+                workspace, provider_tx_id, idempotency_key, binding["network_code"],
+                binding["wallet_binding_id"], asset_id, tx_hash,
+            ),
+        ).fetchone()
+        if not existing:
+            raise FystackWebhookIdempotencyConflict("Multi-chain ledger uniqueness conflict could not be reconciled.")
+        same = (
+            str(existing["user_id"]) == str(binding["user_id"])
+            and str(existing["wallet_binding_id"]) == str(binding["wallet_binding_id"])
+            and str(existing["provider_transaction_id"]) == provider_tx_id
+            and str(existing["provider_event_key"]) == idempotency_key
+            and str(existing["provider_asset_id"]) == asset_id
+            and str(existing["provider_network_id"]) == network_id
+            and int(existing["amount_base_units"]) == amount_base_units
+            and str(existing["tx_hash"]) == tx_hash
+        )
+        if not same:
+            raise FystackWebhookIdempotencyConflict("Fystack reused a transaction key with different multi-chain ledger details.")
+
+    db.execute(
+        """UPDATE fystack_webhook_inbox
+           SET processing_status='processed', processed_at=?,
+               matched_wallet_binding_id=?, matched_user_id=?,
+               settlement_note=? WHERE workspace_id=? AND idempotency_key=?""",
+        (
+            now, binding["wallet_binding_id"], binding["user_id"],
+            asset_symbol + " deposit credited to exact-precision asset ledger",
+            workspace, idempotency_key,
+        ),
+    )
+    db.commit()
+    return {
+        "settled": True,
+        "duplicate": cursor.rowcount == 0,
+        "provider_transaction_id": provider_tx_id,
+        "asset": asset_symbol,
+        "network": str(binding["network_code"]),
+        "amount_base_units": str(amount_base_units),
+        "asset_decimals": decimals,
+        "ledger_entry_id": ledger_id if cursor.rowcount == 1 else None,
+    }
