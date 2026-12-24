@@ -1764,13 +1764,26 @@ class H(BaseHTTPRequestHandler):
                 _supported_networks = {
                     "BTC_MAINNET": {"BTC"},
                     "ETHEREUM_MAINNET": {"ETH", "USDT"},
+                    "BASE_MAINNET": {"ETH", "USDT"},
+                    "POLYGON_MAINNET": {"POL", "USDT"},
                     "BSC_MAINNET": {"BNB", "USDT"},
                     "SOL_MAINNET": {"SOL"},
                     "TRON_MAINNET": {"TRX", "USDT"},
                 }
+                _network_searches = {
+                    "Bitcoin": "BTC_MAINNET",
+                    "Ethereum": "ETHEREUM_MAINNET",
+                    "Base": "BASE_MAINNET",
+                    "Polygon": "POLYGON_MAINNET",
+                    "BNB": "BSC_MAINNET",
+                    "Solana": "SOL_MAINNET",
+                    "Tron": "TRON_MAINNET",
+                }
                 _address_types = {
                     "BTC_MAINNET": "btc",
                     "ETHEREUM_MAINNET": "evm",
+                    "BASE_MAINNET": "evm",
+                    "POLYGON_MAINNET": "evm",
                     "BSC_MAINNET": "evm",
                     "SOL_MAINNET": "sol",
                     "TRON_MAINNET": "tron",
@@ -1778,12 +1791,23 @@ class H(BaseHTTPRequestHandler):
                 _client = FystackClient()
                 _fresh_rows = []
                 _warnings = []
+                _network_by_id = {}
                 try:
-                    _networks = _client.list_networks("")
-                except FystackAPIError:
+                    for _search_term, _expected_code in _network_searches.items():
+                        try:
+                            for _catalog_network in _client.list_networks(_search_term):
+                                if isinstance(_catalog_network, dict):
+                                    _catalog_code = str(_catalog_network.get("internal_code") or "").upper()
+                                    _catalog_id = str(_catalog_network.get("id") or "")
+                                    if _catalog_code == _expected_code and _catalog_id:
+                                        _network_by_id[_catalog_id] = _catalog_network
+                        except FystackAPIError:
+                            _warnings.append(_expected_code + ": network catalog unavailable")
+                    _networks = list(_network_by_id.values())
+                except Exception:
                     return self._json(502, {"error": "Fystack Production network catalog is temporarily unavailable."})
-                if not isinstance(_networks, list):
-                    return self._json(502, {"error": "Fystack Production returned an invalid network catalog."})
+                if not _networks:
+                    return self._json(502, {"error": "Fystack Production returned no supported mainnet networks."})
 
                 for _network in _networks:
                     if not isinstance(_network, dict):
@@ -1803,14 +1827,15 @@ class H(BaseHTTPRequestHandler):
                     _network_id = str(_network.get("id") or "")
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _network_id):
                         continue
-                    try:
-                        _assets = _client.list_assets("", _network_id)
-                    except FystackAPIError:
-                        _warnings.append(_network_code + ": asset catalog unavailable")
-                        continue
-                    for _asset in _assets:
-                        if not isinstance(_asset, dict):
-                            continue
+                    _asset_by_id = {}
+                    for _asset_search in sorted(_allowed_symbols):
+                        try:
+                            for _catalog_asset in _client.list_assets(_asset_search, _network_id):
+                                if isinstance(_catalog_asset, dict) and _catalog_asset.get("id"):
+                                    _asset_by_id[str(_catalog_asset["id"])] = _catalog_asset
+                        except FystackAPIError:
+                            _warnings.append(_network_code + " " + _asset_search + ": asset catalog unavailable")
+                    for _asset in _asset_by_id.values():
                         _symbol = str(_asset.get("symbol") or "").upper()
                         if _symbol not in _allowed_symbols:
                             continue
@@ -1885,6 +1910,15 @@ class H(BaseHTTPRequestHandler):
                     _db = get_db()
                     _now = now_iso()
                     for _item in _fresh_rows:
+                        if _item["network_code"] == "BTC_MAINNET" and _item["symbol"] == "BTC":
+                            # Keep the legacy BTC settlement address table synchronized
+                            # with the latest Fystack address returned by this page.
+                            _db.execute(
+                                """UPDATE bitcoin_deposit_addresses SET address=?
+                                   WHERE wallet_binding_id=? AND user_id=?
+                                     AND network_code='BTC_MAINNET' AND status='active'""",
+                                (_item["address"],_binding["binding_id"],_binding["user_id"]),
+                            )
                         _db.execute(
                             """INSERT INTO fystack_deposit_addresses
                                (id,wallet_binding_id,user_id,workspace_id,network_code,
