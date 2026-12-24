@@ -12,6 +12,8 @@ import json
 import os
 import re
 import time
+import uuid
+from decimal import Decimal
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -57,7 +59,7 @@ class FystackClient:
                 "Fystack Production credentials are not fully configured."
             )
 
-    def request(self, method: str, path: str, payload: dict | None = None):
+    def request(self, method: str, path: str, payload: dict | None = None, idempotency_key: str | None = None):
         if (not isinstance(path, str) or not path.startswith("/")
                 or path.startswith("//") or "://" in path
                 or "\r" in path or "\n" in path):
@@ -77,6 +79,12 @@ class FystackClient:
             "ACCESS-TIMESTAMP": timestamp,
             "ACCESS-SIGN": signature,
         }
+        if idempotency_key is not None:
+            try:
+                idempotency_key = str(uuid.UUID(str(idempotency_key)))
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError("Fystack idempotency key must be a UUID.") from None
+            headers["X-Idempotency-Key"] = idempotency_key
         data = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -208,6 +216,49 @@ class FystackClient:
             query["asset_id"] = asset_id
         suffix = urllib.parse.urlencode(query)
         return self.request("GET", f"/wallets/{wallet_id}/deposit-address?{suffix}")
+
+
+    def request_btc_withdrawal(
+        self,
+        wallet_id: str,
+        asset_id: str,
+        amount_sats: int,
+        recipient_address: str,
+        idempotency_key: str,
+    ):
+        """Create Fystack's own approval-gated BTC withdrawal request."""
+        uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        wallet_id = str(wallet_id or "").strip()
+        asset_id = str(asset_id or "").strip()
+        if not re.fullmatch(uuid_pattern, wallet_id) or not re.fullmatch(uuid_pattern, asset_id):
+            raise ValueError("Fystack wallet and asset IDs must be UUIDs.")
+        if not isinstance(amount_sats, int) or isinstance(amount_sats, bool) or amount_sats <= 0:
+            raise ValueError("BTC withdrawal amount must be a positive integer number of satoshis.")
+        recipient_address = str(recipient_address or "").strip()
+        if not recipient_address or len(recipient_address) > 90:
+            raise ValueError("BTC withdrawal destination address is invalid.")
+        amount = format(Decimal(amount_sats) / Decimal(100_000_000), ".8f")
+        return self.request(
+            "POST",
+            f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/request-withdrawal",
+            {
+                "asset_id": asset_id,
+                "amount": amount,
+                "recipient_address": recipient_address,
+            },
+            idempotency_key=idempotency_key,
+        )
+
+    def get_withdrawal_status(self, wallet_id: str, withdrawal_id: str):
+        uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        wallet_id = str(wallet_id or "").strip()
+        withdrawal_id = str(withdrawal_id or "").strip()
+        if not re.fullmatch(uuid_pattern, wallet_id) or not re.fullmatch(uuid_pattern, withdrawal_id):
+            raise ValueError("Fystack wallet and withdrawal IDs must be UUIDs.")
+        return self.request(
+            "GET",
+            f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/withdrawals/{urllib.parse.quote(withdrawal_id, safe='')}",
+        )
 
     def get_webhook_verification_key(self):
         return self.request(

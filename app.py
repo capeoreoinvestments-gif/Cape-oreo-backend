@@ -30,17 +30,18 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math, uuid
 import psycopg
 from argon2 import PasswordHasher
 from fystack_client import FystackAPIError, FystackClient, FystackConfigurationError
 from fystack_webhooks import (
     FystackWebhookIdempotencyConflict, FystackWebhookPayloadError,
-    store_verified_webhook, verify_fystack_webhook,
+    btc_amount_to_satoshis, settle_confirmed_btc_deposit, store_verified_webhook, verify_fystack_webhook,
 )
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal
 
 PORT = int(os.environ.get("PORT", "10000"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -57,6 +58,8 @@ AUTO_APPROVE = os.environ.get("AUTO_APPROVE", "false").lower() == "true"
 ENABLE_DEPOSITS = os.environ.get("ENABLE_DEPOSITS", "false").lower() == "true"
 ENABLE_WITHDRAWALS = os.environ.get("ENABLE_WITHDRAWALS", "false").lower() == "true"
 ENABLE_FYSTACK_BTC_DEPOSITS = os.environ.get("ENABLE_FYSTACK_BTC_DEPOSITS", "false").lower() == "true"
+ENABLE_FYSTACK_BTC_SETTLEMENT = os.environ.get("ENABLE_FYSTACK_BTC_SETTLEMENT", "false").lower() == "true"
+ENABLE_FYSTACK_BTC_WITHDRAWALS = os.environ.get("ENABLE_FYSTACK_BTC_WITHDRAWALS", "false").lower() == "true"
 
 # --- Owner hash: NO DEFAULT. DB owner_settings wins over env, so Change Passcode works. ---
 def owner_hash():
@@ -255,6 +258,38 @@ def is_bitcoin_mainnet_address(address):
 
     return False
 
+
+
+
+def btc_withdrawal_fingerprint(row):
+    details = {
+        "user_id": str(row["user_id"]),
+        "wallet_binding_id": str(row["wallet_binding_id"]),
+        "provider_wallet_id": str(row["provider_wallet_id"]),
+        "provider_asset_id": str(row["provider_asset_id"]),
+        "provider_network_id": str(row["provider_network_id"]),
+        "amount_sats": int(row["amount_sats"]),
+        "destination_address": str(row["destination_address"]),
+        "network_code": str(row["network_code"]),
+    }
+    raw = json.dumps(details, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def fystack_withdrawal_local_status(status):
+    return {
+        "PENDING": "provider_pending_approval",
+        "PENDING_APPROVAL": "provider_pending_approval",
+        "QUEUED": "queued",
+        "FUNDING_GAS": "funding_gas",
+        "PROCESSING": "processing",
+        "EXECUTED": "executed",
+        "SUCCESS": "completed",
+        "FAILED": "failed",
+        "CANCELLED": "cancelled",
+        "REJECTED": "rejected",
+        "DENIED_BY_POLICY": "rejected",
+    }.get(str(status or "").upper())
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -1191,8 +1226,8 @@ class H(BaseHTTPRequestHandler):
         return value
 
     def _fystack_webhook(self, body):
-        # Fystack server-to-server ingress. Only verified events enter the inbox;
-        # this route never credits deposits, approves withdrawals, or broadcasts.
+        # Fystack server-to-server ingress. Signed events are minimized and
+        # deduplicated. BTC settlement runs only behind three independent flags.
         workspace_id = os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()
         public_key = os.environ.get("FYSTACK_WEBHOOK_PUBLIC_KEY", "").strip()
         if not workspace_id or not public_key:
@@ -1210,6 +1245,30 @@ class H(BaseHTTPRequestHandler):
             result = store_verified_webhook(db, workspace_id, body, event_header)
             db.close()
             db = None
+            settlement = None
+            settlement_active = (
+                ENABLE_FYSTACK_BTC_DEPOSITS
+                and ENABLE_FYSTACK_BTC_SETTLEMENT
+            )
+            if settlement_active and body.get("event") == "deposit.confirmed":
+                settlement_db = None
+                try:
+                    settlement_db = get_db()
+                    settlement = settle_confirmed_btc_deposit(
+                        settlement_db, workspace_id, body
+                    )
+                    settlement_db.close()
+                    settlement_db = None
+                except FystackWebhookIdempotencyConflict:
+                    if settlement_db:
+                        try: settlement_db.rollback(); settlement_db.close()
+                        except Exception: pass
+                    return self._json(409, {"error": "BTC ledger idempotency conflict"})
+                except Exception:
+                    if settlement_db:
+                        try: settlement_db.rollback(); settlement_db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "BTC deposit could not be safely reconciled; provider retry is required"})
         except FystackWebhookPayloadError as exc:
             if db:
                 try: db.close()
@@ -1230,7 +1289,12 @@ class H(BaseHTTPRequestHandler):
             "ok": True,
             "received": True,
             "duplicate": result["duplicate"],
-            "processing_status": "received",
+            "processing_status": (
+                "processed" if settlement and settlement.get("settled")
+                else "ignored" if settlement and not settlement.get("settled")
+                else "received"
+            ),
+            "btc_settlement": settlement,
         })
 
     def _auth_email(self):
@@ -1367,8 +1431,254 @@ class H(BaseHTTPRequestHandler):
             body = self._body() if method in ("POST", "PUT") else {}
             if path == "/api/webhooks/fystack" and method == "POST":
                 return self._fystack_webhook(body)
+            if path == "/api/bitcoin/withdrawals" and method == "POST":
+                if not ENABLE_FYSTACK_BTC_WITHDRAWALS:
+                    return self._json(503, {"error": "Bitcoin withdrawals are not active."})
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"error": "Verify your email before requesting a Bitcoin withdrawal."})
+                _destination = str(body.get("destination_address", "") or "").strip()
+                if not is_bitcoin_mainnet_address(_destination):
+                    return self._json(400, {"error": "Enter a valid Bitcoin Mainnet destination address."})
+                try:
+                    _amount_sats = btc_amount_to_satoshis(body.get("amount_btc", body.get("amount")))
+                except FystackWebhookPayloadError as exc:
+                    return self._json(400, {"error": str(exc)})
+                _db = None
+                try:
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _user = _db.execute(
+                        "SELECT id FROM users WHERE LOWER(email)=? AND email_verified=1 AND status='Success' FOR UPDATE",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _user:
+                        _db.rollback(); _db.close()
+                        return self._json(404, {"error": "Active verified customer account was not found."})
+                    _user_id = str(_user["id"])
+                    _binding = _db.execute(
+                        """SELECT b.id AS binding_id, b.provider_wallet_id,
+                                  a.provider_asset_id, a.provider_network_id
+                           FROM fystack_wallet_bindings b
+                           JOIN bitcoin_deposit_addresses a
+                             ON a.wallet_binding_id=b.id AND a.user_id=b.user_id
+                           WHERE b.user_id=? AND b.workspace_id=?
+                             AND b.ownership_status='verified'
+                             AND a.status='active' AND a.network_code='BTC_MAINNET'
+                           ORDER BY a.created_at DESC LIMIT 1 FOR UPDATE""",
+                        (_user_id, os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()),
+                    ).fetchone()
+                    if not _binding:
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "A verified Fystack Bitcoin wallet is not assigned to this account."})
+                    _balance_row = _db.execute(
+                        """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
+                                  THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
+                           FROM bitcoin_ledger_entries WHERE user_id=?""",
+                        (_user_id,),
+                    ).fetchone()
+                    _balance_sats = int(_balance_row["balance_sats"] or 0)
+                    _reserved_row = _db.execute(
+                        """SELECT COALESCE(SUM(amount_sats),0) AS reserved_sats
+                           FROM bitcoin_withdrawal_requests
+                           WHERE user_id=? AND status IN (
+                             'pending_approval','owner_approved','submitting','provider_pending_approval',
+                             'queued','funding_gas','processing','executed'
+                           )""",
+                        (_user_id,),
+                    ).fetchone()
+                    _reserved_sats = int(_reserved_row["reserved_sats"] or 0)
+                    _available_sats = _balance_sats - _reserved_sats
+                    if _amount_sats > _available_sats:
+                        _db.rollback(); _db.close()
+                        return self._json(409, {
+                            "error": "Insufficient available Bitcoin balance.",
+                            "balance_sats": _balance_sats,
+                            "reserved_sats": _reserved_sats,
+                            "available_sats": max(0, _available_sats),
+                        })
+                    _request_id = "btc-wd-" + secrets.token_hex(12)
+                    _provider_idempotency_key = str(uuid.uuid4())
+                    _created = now_iso()
+                    _fingerprint = btc_withdrawal_fingerprint({
+                        "user_id": _user_id,
+                        "wallet_binding_id": _binding["binding_id"],
+                        "provider_wallet_id": _binding["provider_wallet_id"],
+                        "provider_asset_id": _binding["provider_asset_id"],
+                        "provider_network_id": _binding["provider_network_id"],
+                        "amount_sats": _amount_sats,
+                        "destination_address": _destination,
+                        "network_code": "BTC_MAINNET",
+                    })
+                    _db.execute(
+                        """INSERT INTO bitcoin_withdrawal_requests
+                           (id,user_id,wallet_binding_id,provider_wallet_id,provider_asset_id,
+                            provider_network_id,network_code,amount_sats,destination_address,
+                            status,request_fingerprint,provider_idempotency_key,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,'BTC_MAINNET',?,?,'pending_approval',?,?,?,?)""",
+                        (
+                            _request_id, _user_id, _binding["binding_id"],
+                            _binding["provider_wallet_id"], _binding["provider_asset_id"],
+                            _binding["provider_network_id"], _amount_sats, _destination,
+                            _fingerprint, _provider_idempotency_key, _created, _created,
+                        ),
+                    )
+                    self._audit_in_transaction(
+                        _db, _email, "bitcoin_withdrawal_requested", _request_id,
+                        json.dumps({
+                            "amount_sats": _amount_sats,
+                            "destination_fingerprint": hashlib.sha256(_destination.encode()).hexdigest(),
+                            "wallet_binding_id": _binding["binding_id"],
+                            "request_fingerprint": _fingerprint,
+                        }, separators=(",", ":")),
+                        self._ip(),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(202, {
+                        "ok": True,
+                        "request_id": _request_id,
+                        "status": "pending_approval",
+                        "amount_sats": _amount_sats,
+                        "amount_btc": format(Decimal(_amount_sats) / Decimal(100_000_000), ".8f"),
+                        "network": "BTC_MAINNET",
+                        "message": "Your Bitcoin withdrawal request is reserved and awaiting owner approval. No transaction has been broadcast.",
+                    })
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal request could not be reserved. No funds were moved."})
+
+            if path == "/api/bitcoin/withdrawals" and method == "GET":
+                if not ENABLE_FYSTACK_BTC_WITHDRAWALS:
+                    return self._json(503, {"error": "Bitcoin withdrawals are not active."})
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"error": "Login required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute("SELECT id FROM users WHERE LOWER(email)=?", (_email.lower(),)).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"error": "Customer account not found"})
+                    _rows = _db.execute(
+                        """SELECT id,status,amount_sats,destination_address,provider_status,
+                                  tx_hash,created_at,updated_at,completed_at
+                           FROM bitcoin_withdrawal_requests WHERE user_id=?
+                           ORDER BY created_at DESC LIMIT 100""",
+                        (str(_user["id"]),),
+                    ).fetchall()
+                    _db.close()
+                    return self._json(200, {
+                        "ok": True,
+                        "count": len(_rows),
+                        "withdrawals": [{
+                            "request_id": row["id"],
+                            "status": row["status"],
+                            "provider_status": row["provider_status"],
+                            "amount_sats": int(row["amount_sats"]),
+                            "amount_btc": format(Decimal(int(row["amount_sats"])) / Decimal(100_000_000), ".8f"),
+                            "destination_address": row["destination_address"],
+                            "tx_hash": row["tx_hash"],
+                            "created_at": row["created_at"],
+                            "updated_at": row["updated_at"],
+                            "completed_at": row["completed_at"],
+                        } for row in _rows],
+                    })
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal history is unavailable"})
+
+            if path in ("/api/bitcoin/balance", "/api/bitcoin/ledger") and method == "GET":
+                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
+                    return self._json(503, {"error": "Bitcoin settlement and balance reporting are not active."})
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"error": "Verify your email before viewing Bitcoin account records."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute(
+                        "SELECT id FROM users WHERE LOWER(email)=?",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"error": "Customer account not found"})
+                    _user_id = str(_user["id"])
+                    if path == "/api/bitcoin/balance":
+                        _row = _db.execute(
+                            """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
+                                                       THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
+                               FROM bitcoin_ledger_entries WHERE user_id=?""",
+                            (_user_id,),
+                        ).fetchone()
+                        _balance = int(_row["balance_sats"] or 0)
+                        _db.close()
+                        _btc = format(Decimal(_balance) / Decimal(100_000_000), ".8f")
+                        return self._json(200, {
+                            "ok": True,
+                            "asset": "BTC",
+                            "network": "BTC_MAINNET",
+                            "balance_sats": _balance,
+                            "balance_btc": _btc,
+                            "unit": "satoshi",
+                        })
+                    try:
+                        _limit = int(query.get("limit", ["50"])[0])
+                        _offset = int(query.get("offset", ["0"])[0])
+                    except (TypeError, ValueError):
+                        _db.close()
+                        return self._json(400, {"error": "limit and offset must be whole numbers"})
+                    if _limit < 1 or _limit > 100 or _offset < 0 or _offset > 100000:
+                        _db.close()
+                        return self._json(400, {"error": "limit must be 1–100 and offset must be 0–100000"})
+                    _rows = _db.execute(
+                        """SELECT id, provider_transaction_id, tx_hash, amount_sats,
+                                  entry_type, block_height, created_at
+                           FROM bitcoin_ledger_entries WHERE user_id=?
+                           ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?""",
+                        (_user_id, _limit, _offset),
+                    ).fetchall()
+                    _db.close()
+                    _entries = []
+                    for _entry in _rows:
+                        _sats = int(_entry["amount_sats"])
+                        _entries.append({
+                            "id": _entry["id"],
+                            "provider_transaction_id": _entry["provider_transaction_id"],
+                            "tx_hash": _entry["tx_hash"],
+                            "amount_sats": _sats,
+                            "amount_btc": format(Decimal(_sats) / Decimal(100_000_000), ".8f"),
+                            "entry_type": _entry["entry_type"],
+                            "block_height": _entry["block_height"],
+                            "created_at": _entry["created_at"],
+                            "asset": "BTC",
+                            "network": "BTC_MAINNET",
+                        })
+                    return self._json(200, {
+                        "ok": True,
+                        "asset": "BTC",
+                        "network": "BTC_MAINNET",
+                        "count": len(_entries),
+                        "limit": _limit,
+                        "offset": _offset,
+                        "entries": _entries,
+                    })
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin ledger is not available; verify migration 202612240001"})
             if path == "/api/bitcoin/deposit-address" and method == "GET":
-                if not (ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS):
+                if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
                     return self._json(503, {"error": "Bitcoin deposits are not active. Do not send funds to a previously saved address."})
                 _email = self._auth_email()
                 if not _email:
@@ -1484,6 +1794,494 @@ class H(BaseHTTPRequestHandler):
                     "binding_records_available": _binding_records_available,
                     "note": "Provider IDs are not Cape Oreo customer IDs. Ownership is verified only for an explicit, audited customer binding; unbound wallets remain unverified.",
                 })
+            if path == "/api/owner/fystack/bitcoin-withdrawals" and method == "GET":
+                _owner_ok, _owner_error = self._require_owner({"ownerToken": self.headers.get("X-Owner-Token", "")})
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                try:
+                    _limit = int(query.get("limit", ["100"])[0])
+                    _offset = int(query.get("offset", ["0"])[0])
+                    if _limit < 1 or _limit > 100 or _offset < 0 or _offset > 100000:
+                        return self._json(400, {"error": "limit must be 1–100 and offset must be 0–100000"})
+                    _db = get_db()
+                    _rows = _db.execute(
+                        """SELECT id,user_id,wallet_binding_id,provider_wallet_id,provider_asset_id,
+                                  provider_network_id,amount_sats,destination_address,status,
+                                  request_fingerprint,provider_withdrawal_id,provider_status,
+                                  owner_approved_at,tx_hash,created_at,updated_at
+                           FROM bitcoin_withdrawal_requests
+                           ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+                        (_limit, _offset),
+                    ).fetchall()
+                    _db.close()
+                    return self._json(200, {
+                        "ok": True,
+                        "count": len(_rows),
+                        "withdrawals": [{
+                            "request_id": row["id"],
+                            "customer_id": row["user_id"],
+                            "wallet_binding_id": row["wallet_binding_id"],
+                            "provider_wallet_id": row["provider_wallet_id"],
+                            "provider_asset_id": row["provider_asset_id"],
+                            "provider_network_id": row["provider_network_id"],
+                            "amount_sats": int(row["amount_sats"]),
+                            "amount_btc": format(Decimal(int(row["amount_sats"])) / Decimal(100_000_000), ".8f"),
+                            "destination_address": row["destination_address"],
+                            "status": row["status"],
+                            "provider_status": row["provider_status"],
+                            "request_fingerprint": row["request_fingerprint"],
+                            "provider_withdrawal_id": row["provider_withdrawal_id"],
+                            "owner_approved_at": row["owner_approved_at"],
+                            "tx_hash": row["tx_hash"],
+                            "created_at": row["created_at"],
+                            "updated_at": row["updated_at"],
+                        } for row in _rows],
+                    })
+                except Exception:
+                    try: _db.close()
+                    except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal approval queue is unavailable"})
+
+            if path == "/api/owner/fystack/bitcoin-withdrawals/approve" and method == "POST":
+                if not ENABLE_FYSTACK_BTC_WITHDRAWALS:
+                    return self._json(503, {"error": "Bitcoin withdrawals are not active"})
+                _owner_ok, _owner_error = self._require_owner(body)
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _request_id = str(body.get("request_id", "") or "").strip()
+                _supplied = str(body.get("request_fingerprint", "") or "").strip()
+                if not _request_id or not _supplied:
+                    return self._json(400, {"error": "request_id and request_fingerprint are required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _row = _db.execute(
+                        "SELECT * FROM bitcoin_withdrawal_requests WHERE id=? FOR UPDATE",
+                        (_request_id,),
+                    ).fetchone()
+                    if not _row:
+                        _db.rollback(); _db.close()
+                        return self._json(404, {"error": "Bitcoin withdrawal request not found"})
+                    _current = btc_withdrawal_fingerprint(_row)
+                    if not secrets.compare_digest(_current, str(_row["request_fingerprint"])) or not secrets.compare_digest(_current, _supplied):
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Withdrawal details changed; approval fingerprint mismatch"})
+                    if _row["status"] == "owner_approved":
+                        _db.rollback(); _db.close()
+                        return self._json(200, {
+                            "ok": True,
+                            "request_id": _request_id,
+                            "status": "owner_approved",
+                            "provider_idempotency_key": _row["provider_idempotency_key"],
+                            "message": "Approval was already recorded. No provider transaction was submitted.",
+                        })
+                    if _row["status"] != "pending_approval":
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Only pending owner-review requests may be approved"})
+                    _now = now_iso()
+                    _db.execute(
+                        """UPDATE bitcoin_withdrawal_requests
+                           SET status='owner_approved',owner_approved_by='owner',
+                               owner_approved_at=?,updated_at=? WHERE id=?""",
+                        (_now, _now, _request_id),
+                    )
+                    self._audit_in_transaction(
+                        _db, "owner", "bitcoin_withdrawal_owner_approved", _request_id,
+                        json.dumps({"request_fingerprint": _current}, separators=(",", ":")),
+                        self._ip(),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(200, {
+                        "ok": True,
+                        "request_id": _request_id,
+                        "status": "owner_approved",
+                        "provider_idempotency_key": _row["provider_idempotency_key"],
+                        "message": "Internal owner approval was recorded. Fystack has not been asked to create or broadcast a transaction; the provider request must be created using the same idempotency key and remain subject to Fystack signer approvals.",
+                    })
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal approval could not be recorded"})
+
+            if path == "/api/owner/fystack/bitcoin-withdrawals/record-provider" and method == "POST":
+                _owner_ok, _owner_error = self._require_owner(body)
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _request_id = str(body.get("request_id", "") or "").strip()
+                _provider_id = str(body.get("provider_withdrawal_id", "") or "").strip()
+                _fingerprint = str(body.get("request_fingerprint", "") or "").strip()
+                if not _request_id or not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _provider_id):
+                    return self._json(400, {"error": "request_id and valid Fystack withdrawal UUID are required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _row = _db.execute(
+                        "SELECT * FROM bitcoin_withdrawal_requests WHERE id=?",
+                        (_request_id,),
+                    ).fetchone()
+                    _db.close(); _db = None
+                    if not _row:
+                        return self._json(404, {"error": "Local Bitcoin withdrawal request not found"})
+                    _current = btc_withdrawal_fingerprint(_row)
+                    if not secrets.compare_digest(_current, str(_row["request_fingerprint"])) or not secrets.compare_digest(_current, _fingerprint):
+                        return self._json(409, {"error": "Approved withdrawal fingerprint does not match the current request"})
+                    if _row["status"] not in ("owner_approved", "provider_pending_approval", "queued", "funding_gas", "processing", "executed"):
+                        return self._json(409, {"error": "The local withdrawal must be owner-approved before linking a provider request"})
+                    if _row["provider_withdrawal_id"] and _row["provider_withdrawal_id"] != _provider_id:
+                        return self._json(409, {"error": "A different Fystack withdrawal is already linked to this request"})
+                    _provider = FystackClient().get_withdrawal_status(
+                        _row["provider_wallet_id"], _provider_id
+                    )
+                    if str((_provider or {}).get("id", "")) != _provider_id:
+                        return self._json(409, {"error": "Fystack withdrawal ID does not match provider status response"})
+                    if str((_provider or {}).get("wallet_id", "")) != str(_row["provider_wallet_id"]):
+                        return self._json(409, {"error": "Fystack withdrawal belongs to a different provider wallet"})
+                    if str((_provider or {}).get("asset_id", "")) != str(_row["provider_asset_id"]):
+                        return self._json(409, {"error": "Fystack withdrawal asset does not match the approved BTC asset"})
+                    if str((_provider or {}).get("recipient_address", "")) != str(_row["destination_address"]):
+                        return self._json(409, {"error": "Fystack withdrawal destination does not match owner-approved destination"})
+                    if btc_amount_to_satoshis((_provider or {}).get("amount")) != int(_row["amount_sats"]):
+                        return self._json(409, {"error": "Fystack withdrawal amount does not match the owner-approved satoshi amount"})
+                    _provider_status = str((_provider or {}).get("status", "") or "").upper()
+                    _local_status = fystack_withdrawal_local_status(_provider_status)
+                    if not _local_status:
+                        return self._json(409, {"error": "Fystack returned an unsupported withdrawal status"})
+                    _db = get_db()
+                    _now = now_iso()
+                    _db.execute(
+                        """UPDATE bitcoin_withdrawal_requests
+                           SET provider_withdrawal_id=?,provider_status=?,status=?,updated_at=?
+                           WHERE id=?""",
+                        (_provider_id, _provider_status, _local_status, _now, _request_id),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(200, {
+                        "ok": True,
+                        "request_id": _request_id,
+                        "provider_withdrawal_id": _provider_id,
+                        "status": _local_status,
+                        "provider_status": _provider_status,
+                        "message": "Provider request linked after read-only reconciliation. Fystack signer approval remains independent.",
+                    })
+                except FystackConfigurationError:
+                    return self._json(503, {"error": "Fystack Production credentials are not configured"})
+                except FystackAPIError:
+                    return self._json(503, {"error": "Fystack withdrawal status is unavailable"})
+                except FystackWebhookPayloadError as exc:
+                    return self._json(409, {"error": str(exc)})
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Provider withdrawal reconciliation failed"})
+
+            if path == "/api/owner/fystack/bitcoin-withdrawals/sync" and method == "POST":
+                _owner_ok, _owner_error = self._require_owner(body)
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _request_id = str(body.get("request_id", "") or "").strip()
+                if not _request_id:
+                    return self._json(400, {"error": "request_id is required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _row = _db.execute(
+                        "SELECT * FROM bitcoin_withdrawal_requests WHERE id=?",
+                        (_request_id,),
+                    ).fetchone()
+                    _db.close(); _db = None
+                    if not _row:
+                        return self._json(404, {"error": "Bitcoin withdrawal request not found"})
+                    if _row["status"] == "completed":
+                        return self._json(200, {
+                            "ok": True,
+                            "request_id": _request_id,
+                            "status": "completed",
+                            "tx_hash": _row["tx_hash"],
+                            "duplicate": True,
+                        })
+                    if not _row["provider_withdrawal_id"]:
+                        return self._json(409, {"error": "A Fystack withdrawal must be linked before status reconciliation"})
+                    _client = FystackClient()
+                    _provider = _client.get_withdrawal_status(
+                        _row["provider_wallet_id"], _row["provider_withdrawal_id"]
+                    )
+                    if str((_provider or {}).get("id", "")) != str(_row["provider_withdrawal_id"]):
+                        return self._json(409, {"error": "Fystack withdrawal ID does not match local request"})
+                    if str((_provider or {}).get("wallet_id", "")) != str(_row["provider_wallet_id"]):
+                        return self._json(409, {"error": "Fystack withdrawal wallet does not match local request"})
+                    if str((_provider or {}).get("asset_id", "")) != str(_row["provider_asset_id"]):
+                        return self._json(409, {"error": "Fystack withdrawal asset does not match local request"})
+                    if str((_provider or {}).get("recipient_address", "")) != str(_row["destination_address"]):
+                        return self._json(409, {"error": "Fystack withdrawal destination does not match local request"})
+                    try:
+                        _provider_amount_sats = btc_amount_to_satoshis((_provider or {}).get("amount"))
+                    except FystackWebhookPayloadError:
+                        return self._json(409, {"error": "Fystack withdrawal amount is invalid"})
+                    if _provider_amount_sats != int(_row["amount_sats"]):
+                        return self._json(409, {"error": "Fystack withdrawal amount does not match local request"})
+                    _provider_status = str((_provider or {}).get("status", "") or "").upper()
+                    _local_status = fystack_withdrawal_local_status(_provider_status)
+                    if not _local_status:
+                        return self._json(502, {"error": "Fystack returned an unsupported withdrawal status"})
+
+                    if _provider_status in ("FAILED", "CANCELLED", "REJECTED", "DENIED_BY_POLICY"):
+                        _db = get_db()
+                        _now = now_iso()
+                        _db.execute(
+                            """UPDATE bitcoin_withdrawal_requests
+                               SET status=?,provider_status=?,updated_at=? WHERE id=?""",
+                            (_local_status, _provider_status, _now, _request_id),
+                        )
+                        _db.commit(); _db.close(); _db = None
+                        return self._json(200, {
+                            "ok": True,
+                            "request_id": _request_id,
+                            "status": _local_status,
+                            "provider_status": _provider_status,
+                            "reservation_released": True,
+                            "ledger_debit_posted": False,
+                        })
+
+                    if _provider_status != "SUCCESS":
+                        _db = get_db()
+                        _now = now_iso()
+                        _db.execute(
+                            """UPDATE bitcoin_withdrawal_requests
+                               SET status=?,provider_status=?,updated_at=? WHERE id=?""",
+                            (_local_status, _provider_status, _now, _request_id),
+                        )
+                        _db.commit(); _db.close(); _db = None
+                        return self._json(200, {
+                            "ok": True,
+                            "request_id": _request_id,
+                            "status": _local_status,
+                            "provider_status": _provider_status,
+                            "reservation_retained": True,
+                            "ledger_debit_posted": False,
+                            "message": "Fystack has not reached final SUCCESS. The satoshi reservation remains active.",
+                        })
+
+                    _provider_tx = (_provider or {}).get("transaction")
+                    if not isinstance(_provider_tx, dict):
+                        return self._json(409, {"error": "Fystack SUCCESS response has no transaction evidence"})
+                    _provider_tx_hash = str(_provider_tx.get("tx_hash") or _provider_tx.get("hash") or "").lower()
+                    if not re.fullmatch(r"[0-9a-f]{64}", _provider_tx_hash):
+                        return self._json(409, {"error": "Fystack final transaction hash is missing or invalid"})
+                    if str(_provider_tx.get("status", "") or "").lower() != "confirmed":
+                        return self._json(409, {"error": "Fystack transaction is not confirmed; no debit was posted"})
+
+                    _created_day = str(_row["created_at"] or "")[:10]
+                    _today = datetime.now(timezone.utc).date().isoformat()
+                    _provider_rows = _client.list_workspace_transactions(
+                        direction="out",
+                        statuses=["confirmed"],
+                        limit=100,
+                        offset=0,
+                        date_from=_created_day,
+                        date_to=_today,
+                        asset_id=_row["provider_asset_id"],
+                        network_id=_row["provider_network_id"],
+                    )
+                    _matches = []
+                    for _candidate in _provider_rows:
+                        if not isinstance(_candidate, dict):
+                            continue
+                        _candidate_hash = str(_candidate.get("tx_hash") or "").lower()
+                        try:
+                            _candidate_sats = btc_amount_to_satoshis(_candidate.get("amount"))
+                        except FystackWebhookPayloadError:
+                            continue
+                        if (
+                            _candidate_hash == _provider_tx_hash
+                            and str(_candidate.get("wallet_id", "")) == str(_row["provider_wallet_id"])
+                            and str(_candidate.get("asset_id", "")) == str(_row["provider_asset_id"])
+                            and str(_candidate.get("network_id", "")) == str(_row["provider_network_id"])
+                            and str(_candidate.get("to_address", "")) == str(_row["destination_address"])
+                            and str(_candidate.get("direction", "")).lower() == "out"
+                            and str(_candidate.get("status", "")).lower() == "confirmed"
+                            and _candidate_sats == int(_row["amount_sats"])
+                            and isinstance(_candidate.get("id"), str)
+                            and _candidate.get("id")
+                        ):
+                            _matches.append(_candidate)
+                    if len(_matches) != 1:
+                        return self._json(409, {"error": "No unique confirmed Fystack workspace transaction matches the approved withdrawal; no debit was posted"})
+                    _confirmed = _matches[0]
+                    _block_height = _confirmed.get("block_number")
+                    if not isinstance(_block_height, int) or isinstance(_block_height, bool) or _block_height <= 0:
+                        return self._json(409, {"error": "Confirmed Fystack transaction has no valid block height; no debit was posted"})
+
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _locked = _db.execute(
+                        "SELECT * FROM bitcoin_withdrawal_requests WHERE id=? FOR UPDATE",
+                        (_request_id,),
+                    ).fetchone()
+                    if not _locked:
+                        _db.rollback(); _db.close()
+                        return self._json(404, {"error": "Bitcoin withdrawal request disappeared"})
+                    # Serialize settlement against new customer withdrawals so
+                    # balance and active reservations cannot be read mid-transition.
+                    _locked_user = _db.execute(
+                        "SELECT id FROM users WHERE id=? FOR UPDATE",
+                        (_locked["user_id"],),
+                    ).fetchone()
+                    if not _locked_user:
+                        _db.rollback(); _db.close()
+                        return self._json(404, {"error": "Bitcoin withdrawal customer account no longer exists"})
+                    _current = btc_withdrawal_fingerprint(_locked)
+                    if not secrets.compare_digest(_current, str(_locked["request_fingerprint"])):
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Withdrawal request changed during reconciliation"})
+                    if _locked["status"] == "completed":
+                        _db.rollback(); _db.close()
+                        return self._json(200, {
+                            "ok": True, "request_id": _request_id,
+                            "status": "completed", "tx_hash": _locked["tx_hash"],
+                            "duplicate": True,
+                        })
+                    if str(_locked["provider_withdrawal_id"]) != str(_row["provider_withdrawal_id"]):
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Provider withdrawal reference changed during reconciliation"})
+                    _now = now_iso()
+                    _debit_id = "btc-led-" + secrets.token_hex(12)
+                    _debit_cursor = _db.execute(
+                        """INSERT INTO bitcoin_ledger_entries
+                           (id,user_id,wallet_binding_id,provider_workspace_id,
+                            provider_transaction_id,provider_event_key,provider_asset_id,
+                            provider_network_id,network_code,tx_hash,amount_sats,
+                            entry_type,block_height,created_at,created_by)
+                           VALUES (?,?,?,?,?,?,?,?,'BTC_MAINNET',?,?,'debit',?,?,?)
+                           ON CONFLICT DO NOTHING""",
+                        (
+                            _debit_id, _locked["user_id"], _locked["wallet_binding_id"],
+                            os.environ.get("FYSTACK_WORKSPACE_ID", "").strip(),
+                            str(_confirmed["id"]), "withdrawal:" + _request_id,
+                            _locked["provider_asset_id"], _locked["provider_network_id"],
+                            _provider_tx_hash, int(_locked["amount_sats"]), _block_height,
+                            _now, "fystack_withdrawal_success",
+                        ),
+                    )
+                    if _debit_cursor.rowcount == 0:
+                        _existing_debit = _db.execute(
+                            """SELECT user_id,wallet_binding_id,provider_transaction_id,
+                                      provider_event_key,amount_sats,tx_hash
+                               FROM bitcoin_ledger_entries
+                               WHERE provider_workspace_id=? AND
+                                 (provider_transaction_id=? OR provider_event_key=? OR
+                                  (network_code='BTC_MAINNET' AND wallet_binding_id=? AND tx_hash=? AND entry_type='debit'))
+                               LIMIT 1""",
+                            (
+                                os.environ.get("FYSTACK_WORKSPACE_ID", "").strip(),
+                                str(_confirmed["id"]),
+                                "withdrawal:" + _request_id,
+                                _locked["wallet_binding_id"],
+                                _provider_tx_hash,
+                            ),
+                        ).fetchone()
+                        if not _existing_debit or (
+                            str(_existing_debit["user_id"]) != str(_locked["user_id"])
+                            or str(_existing_debit["wallet_binding_id"]) != str(_locked["wallet_binding_id"])
+                            or str(_existing_debit["provider_transaction_id"]) != str(_confirmed["id"])
+                            or str(_existing_debit["provider_event_key"]) != "withdrawal:" + _request_id
+                            or int(_existing_debit["amount_sats"]) != int(_locked["amount_sats"])
+                            or str(_existing_debit["tx_hash"]).lower() != _provider_tx_hash
+                        ):
+                            _db.rollback(); _db.close(); _db = None
+                            return self._json(409, {"error": "A conflicting BTC debit already exists; withdrawal was not marked completed"})
+                    _db.execute(
+                        """UPDATE bitcoin_withdrawal_requests
+                           SET status='completed',provider_status='SUCCESS',
+                               tx_hash=?,updated_at=?,completed_at=?
+                           WHERE id=?""",
+                        (_provider_tx_hash, _now, _now, _request_id),
+                    )
+                    self._audit_in_transaction(
+                        _db, "owner", "bitcoin_withdrawal_settled", _request_id,
+                        json.dumps({
+                            "provider_transaction_id": _confirmed["id"],
+                            "tx_hash": _provider_tx_hash,
+                            "amount_sats": int(_locked["amount_sats"]),
+                            "block_height": _block_height,
+                        }, separators=(",", ":")),
+                        self._ip(),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(200, {
+                        "ok": True,
+                        "request_id": _request_id,
+                        "status": "completed",
+                        "provider_status": "SUCCESS",
+                        "tx_hash": _provider_tx_hash,
+                        "amount_sats": int(_locked["amount_sats"]),
+                        "ledger_debit_posted": True,
+                    })
+                except FystackConfigurationError:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Fystack Production credentials are not configured"})
+                except FystackAPIError:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Fystack withdrawal status or workspace transaction history is unavailable"})
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal reconciliation failed; no unverified ledger debit is allowed"})
+
+            if path == "/api/owner/fystack/bitcoin-withdrawals/reject" and method == "POST":
+                _owner_ok, _owner_error = self._require_owner(body)
+                if not _owner_ok:
+                    return self._json(401, _owner_error)
+                _request_id = str(body.get("request_id", "") or "").strip()
+                _fingerprint = str(body.get("request_fingerprint", "") or "").strip()
+                _reason = str(body.get("reason", "") or "").strip()
+                if not _request_id or len(_request_id) > 100 or len(_reason) < 5 or len(_reason) > 500:
+                    return self._json(400, {"error": "request_id and a 5–500 character rejection reason are required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _row = _db.execute(
+                        "SELECT * FROM bitcoin_withdrawal_requests WHERE id=? FOR UPDATE",
+                        (_request_id,),
+                    ).fetchone()
+                    if not _row:
+                        _db.rollback(); _db.close()
+                        return self._json(404, {"error": "Bitcoin withdrawal request not found"})
+                    _current = btc_withdrawal_fingerprint(_row)
+                    if not secrets.compare_digest(_current, str(_row["request_fingerprint"])) or not secrets.compare_digest(_current, _fingerprint):
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Withdrawal details changed; approval fingerprint mismatch"})
+                    if _row["status"] != "pending_approval":
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"error": "Only pending owner-review requests may be rejected"})
+                    _now = now_iso()
+                    _db.execute(
+                        """UPDATE bitcoin_withdrawal_requests
+                           SET status='rejected',owner_approved_by='owner',owner_approved_at=?,
+                               last_error_code=?,updated_at=? WHERE id=?""",
+                        (_now, _reason[:240], _now, _request_id),
+                    )
+                    self._audit_in_transaction(
+                        _db, "owner", "bitcoin_withdrawal_rejected", _request_id,
+                        json.dumps({"request_fingerprint": _current, "reason": _reason[:500]}, separators=(",", ":")),
+                        self._ip(),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(200, {"ok": True, "request_id": _request_id, "status": "rejected"})
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin withdrawal rejection could not be recorded"})
+
             if path == "/api/owner/fystack/bitcoin-addresses/assign" and method == "POST":
                 _owner_ok, _owner_error = self._require_owner(body)
                 if not _owner_ok:
@@ -1945,7 +2743,9 @@ class H(BaseHTTPRequestHandler):
             # Health
             if path == "/api/capabilities" and method == "GET":
                 return self._json(200, {"ok": True, "deposits_enabled": ENABLE_DEPOSITS,
-                    "bitcoin_deposits_enabled": ENABLE_DEPOSITS and ENABLE_FYSTACK_BTC_DEPOSITS,
+                    "bitcoin_deposits_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
+                    "bitcoin_settlement_enabled": ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT,
+                    "bitcoin_withdrawals_enabled": ENABLE_FYSTACK_BTC_WITHDRAWALS,
                     "withdrawals_enabled": ENABLE_WITHDRAWALS,
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
                     "payout_records": "manual_owner_attestation_only"})

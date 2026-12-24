@@ -51,6 +51,63 @@ class InboxDB:
         self.closed = True
 
 
+
+class SettlementCursor:
+    def __init__(self, rowcount=0, rows=None, row=None):
+        self.rowcount = rowcount
+        self.rows = rows or []
+        self.row = row
+    def fetchall(self): return self.rows
+    def fetchone(self): return self.row
+
+
+class SettlementDB:
+    def __init__(self, match=True, insert_rowcount=1):
+        self.match = match
+        self.insert_rowcount = insert_rowcount
+        self.calls = []
+        self.commits = 0
+        self.rollbacks = 0
+        self.closed = False
+        self.insert_params = None
+
+    def execute(self, sql, params=()):
+        self.calls.append((sql, params))
+        compact = " ".join(sql.split())
+        if "FROM fystack_wallet_bindings b JOIN bitcoin_deposit_addresses" in compact:
+            rows = []
+            if self.match:
+                rows = [{
+                    "binding_id": "binding-1",
+                    "user_id": "internal-customer-1",
+                    "provider_user_id": None,
+                    "address": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                    "provider_asset_id": "32345678-1234-1234-1234-123456789012",
+                    "provider_network_id": "22345678-1234-1234-1234-123456789012",
+                    "network_code": "BTC_MAINNET",
+                }]
+            return SettlementCursor(rows=rows)
+        if compact.startswith("UPDATE fystack_wallet_bindings"):
+            return SettlementCursor(rowcount=1)
+        if compact.startswith("INSERT INTO bitcoin_ledger_entries"):
+            self.insert_params = params
+            return SettlementCursor(rowcount=self.insert_rowcount)
+        if compact.startswith("SELECT user_id, wallet_binding_id, amount_sats, tx_hash"):
+            return SettlementCursor(row={
+                "user_id": "internal-customer-1",
+                "wallet_binding_id": "binding-1",
+                "amount_sats": 12_500_000,
+                "tx_hash": "a" * 64,
+            })
+        if compact.startswith("UPDATE fystack_webhook_inbox"):
+            return SettlementCursor(rowcount=1)
+        raise AssertionError("Unexpected settlement SQL: " + compact)
+
+    def commit(self): self.commits += 1
+    def rollback(self): self.rollbacks += 1
+    def close(self): self.closed = True
+
+
 class Request:
     def __init__(self, payload, signature, event_header):
         raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
@@ -84,19 +141,104 @@ class FystackWebhookRouteTests(unittest.TestCase):
             canonicalize_webhook_payload(self.payload)
         ).signature.hex()
 
-    def send(self, db, signature=None, event_header=None, public_key=None):
+    def send(self, db, signature=None, event_header=None, public_key=None, payload=None):
+        body = payload if payload is not None else self.payload
+        if signature is None:
+            signature = self.signing_key.sign(canonicalize_webhook_payload(body)).signature.hex()
         request = Request(
-            self.payload,
-            signature if signature is not None else self.signature,
-            event_header if event_header is not None else self.payload["event"],
+            body,
+            signature,
+            event_header if event_header is not None else body["event"],
         )
         env = {
             "FYSTACK_WORKSPACE_ID": "workspace-1",
             "FYSTACK_WEBHOOK_PUBLIC_KEY": public_key if public_key is not None else self.public_key,
         }
         with patch.dict(os.environ, env, clear=False):
+            if isinstance(db, list):
+                with patch.object(backend, "get_db", side_effect=db):
+                    return backend.H._route(request, "POST")
             with patch.object(backend, "get_db", return_value=db):
                 return backend.H._route(request, "POST")
+
+
+    def _btc_confirmed_payload(self):
+        return {
+            "webhook_id": "hook-btc-1",
+            "resource_id": "provider-btc-tx-1",
+            "workspace_id": "workspace-1",
+            "event": "deposit.confirmed",
+            "payload": {
+                "id": "provider-btc-tx-1",
+                "idempotency_key": "btc-event-1",
+                "wallet_id": "12345678-1234-1234-1234-123456789012",
+                "user_id": "provider-user-1",
+                "workspace_id": "workspace-1",
+                "asset_id": "32345678-1234-1234-1234-123456789012",
+                "network_id": "22345678-1234-1234-1234-123456789012",
+                "amount": "0.125",
+                "direction": "in",
+                "status": "confirmed",
+                "tx_hash": "a" * 64,
+                "to_address": "bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh",
+                "block_number": 900001,
+                "asset": {"symbol": "BTC", "decimals": 8},
+                "network": {"internal_code": "BTC_MAINNET"},
+            },
+        }
+
+    def test_confirmed_btc_webhook_credits_only_when_all_three_settlement_flags_are_enabled(self):
+        inbox = InboxDB()
+        ledger = SettlementDB()
+        payload = self._btc_confirmed_payload()
+        env = {
+            "FYSTACK_WORKSPACE_ID": "workspace-1",
+            "FYSTACK_WEBHOOK_PUBLIC_KEY": self.public_key,
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "get_db", side_effect=[inbox, ledger]):
+                        response = self.send([inbox, ledger], payload=payload)
+        self.assertEqual(response[0], 200)
+        self.assertTrue(response[1]["btc_settlement"]["settled"])
+        self.assertEqual(response[1]["btc_settlement"]["amount_sats"], 12_500_000)
+        self.assertEqual(ledger.insert_params[9], 12_500_000)
+        self.assertEqual(ledger.commits, 1)
+        self.assertTrue(inbox.closed)
+        self.assertTrue(ledger.closed)
+
+    def test_confirmed_btc_webhook_is_only_inboxed_when_settlement_flags_are_off(self):
+        inbox = InboxDB()
+        payload = self._btc_confirmed_payload()
+        with patch.dict(os.environ, {
+            "FYSTACK_WORKSPACE_ID": "workspace-1",
+            "FYSTACK_WEBHOOK_PUBLIC_KEY": self.public_key,
+        }, clear=False):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", False):
+                    with patch.object(backend, "get_db", return_value=inbox):
+                        response = self.send(inbox, payload=payload)
+        self.assertEqual(response[0], 200)
+        self.assertIsNone(response[1]["btc_settlement"])
+        self.assertEqual(len(inbox.rows), 1)
+
+    def test_confirmed_btc_webhook_with_unmatched_address_does_not_post_ledger(self):
+        inbox = InboxDB()
+        ledger = SettlementDB(match=False)
+        payload = self._btc_confirmed_payload()
+        with patch.dict(os.environ, {
+            "FYSTACK_WORKSPACE_ID": "workspace-1",
+            "FYSTACK_WEBHOOK_PUBLIC_KEY": self.public_key,
+        }, clear=False):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "get_db", side_effect=[inbox, ledger]):
+                        response = self.send([inbox, ledger], payload=payload)
+        self.assertEqual(response[0], 200)
+        self.assertFalse(response[1]["btc_settlement"]["settled"])
+        self.assertIsNone(ledger.insert_params)
+        self.assertTrue(any("processing_status='ignored'" in sql for sql, _ in ledger.calls))
 
     def test_valid_signed_webhook_is_recorded_in_inbox_only(self):
         db = InboxDB()
