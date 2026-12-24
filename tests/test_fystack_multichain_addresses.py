@@ -175,14 +175,25 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
         self.assertTrue(lookup_db.closed)
         self.assertTrue(persist_db.closed)
 
-    def test_multichain_addresses_remain_unavailable_when_settlement_is_off(self):
+    def test_verified_wallet_addresses_are_visible_while_settlement_is_off(self):
+        lookup_db = MultiChainDB()
+        persist_db = MultiChainDB()
+        provider = MultiChainFystack()
         request = Request()
         with patch.object(backend.H, "_request_guard", return_value=None):
             with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
                 with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", False):
-                    with patch.object(backend, "get_db", side_effect=AssertionError("DB must not be read")):
-                        result = backend.H._route(request, "GET")
-        self.assertEqual(result[0], 503)
+                    with patch.object(backend, "_email_is_verified", return_value=True):
+                        with patch.object(backend, "FystackClient", return_value=provider):
+                            with patch.object(backend, "get_db", side_effect=[lookup_db, persist_db]):
+                                result = backend.H._route(request, "GET")
+        self.assertEqual(result[0], 200)
+        self.assertTrue(result[1]["ok"])
+        self.assertFalse(result[1]["deposits_enabled"])
+        self.assertFalse(result[1]["settlement_enabled"])
+        self.assertEqual(len(result[1]["addresses"]), 5)
+        self.assertTrue(all(item["address_available"] for item in result[1]["addresses"]))
+        self.assertTrue(all(not item["receiving_enabled"] for item in result[1]["addresses"]))
 
     def test_customer_without_verified_hyper_wallet_gets_no_addresses(self):
         lookup_db = MultiChainDB(binding=None)
