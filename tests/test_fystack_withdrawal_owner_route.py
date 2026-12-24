@@ -68,12 +68,14 @@ class ApprovalDB:
         if "SELECT id FROM users WHERE id=? FOR UPDATE" in compact:
             return Cursor({"id": self.row["user_id"]})
         if compact.startswith("UPDATE bitcoin_withdrawal_requests"):
+            _provider_offset = 0
             if "provider_execution_wallet_id=?" in compact:
                 self.row["provider_execution_wallet_id"] = params[0]
+                _provider_offset = 1
             if "provider_withdrawal_id=?" in compact:
-                self.row["provider_withdrawal_id"] = params[0]
-                self.row["provider_status"] = params[1]
-                self.row["status"] = params[2]
+                self.row["provider_withdrawal_id"] = params[_provider_offset]
+                self.row["provider_status"] = params[_provider_offset + 1]
+                self.row["status"] = params[_provider_offset + 2]
             if "status='owner_approved'" in compact:
                 self.row["status"] = "owner_approved"
                 self.row["owner_approved_at"] = params[0]
