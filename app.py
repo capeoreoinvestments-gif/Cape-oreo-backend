@@ -2735,7 +2735,7 @@ class H(BaseHTTPRequestHandler):
                             "provider_wallet_id": _existing["provider_wallet_id"],
                             "address": _address_row["address"] if _address_row else None,
                             "address_status": _address_row["status"] if _address_row else None,
-                            "customer_deposits_enabled": False,
+                            "customer_deposits_enabled": bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT),
                         }
                         _db.close(); _db = None
                         return self._json(200, _result)
@@ -2997,7 +2997,7 @@ class H(BaseHTTPRequestHandler):
                         "address":_address,
                         "sweep_task_attached":bool(_sweep_task_id),
                         "automatic_treasury_sweep":"configured" if _sweep_task_id else "not_configured",
-                        "customer_deposits_enabled":False,
+                        "customer_deposits_enabled":bool(ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT),
                     })
                 except FystackConfigurationError:
                     return self._json(503, {"error":"Fystack Production credentials are not configured."})
