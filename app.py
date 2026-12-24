@@ -1693,6 +1693,105 @@ class H(BaseHTTPRequestHandler):
                         try: _db.close()
                         except Exception: pass
                     return self._json(503, {"error": "Bitcoin ledger is not available; verify migration 202612240001"})
+            if path == "/api/bitcoin/wallet-status" and method == "GET":
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"error": "Verify your email before viewing your Bitcoin wallet."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _row = _db.execute(
+                        """SELECT a.address, a.network_code, a.provider_asset_id,
+                                  a.provider_network_id, b.wallet_type, b.wallet_purpose
+                           FROM bitcoin_deposit_addresses a
+                           JOIN fystack_wallet_bindings b
+                             ON b.id=a.wallet_binding_id AND b.user_id=a.user_id
+                           JOIN users u ON u.id=a.user_id
+                           WHERE LOWER(u.email)=? AND a.status='active'
+                             AND a.network_code='BTC_MAINNET'
+                             AND b.ownership_status='verified'
+                           ORDER BY a.created_at DESC LIMIT 1""",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _row:
+                        _db.close()
+                        return self._json(200, {
+                            "ok": True,
+                            "wallet_status": "not_provisioned",
+                            "network": "BTC_MAINNET",
+                            "asset": "BTC",
+                            "receiving_enabled": False,
+                            "address": None,
+                            "address_preview": None,
+                            "balance_sats": 0,
+                            "balance_btc": "0.00000000",
+                            "transactions": [],
+                            "message": "A Bitcoin wallet has not yet been assigned to this account. Do not send funds.",
+                        })
+                    _entries = _db.execute(
+                        """SELECT provider_transaction_id, tx_hash, amount_sats,
+                                  block_height, created_at
+                           FROM bitcoin_ledger_entries
+                           WHERE user_id=? AND wallet_binding_id=(
+                             SELECT id FROM fystack_wallet_bindings
+                             WHERE provider_wallet_id=(
+                               SELECT b.provider_wallet_id
+                               FROM fystack_wallet_bindings b
+                               JOIN bitcoin_deposit_addresses a2 ON a2.wallet_binding_id=b.id
+                               WHERE a2.address=? AND b.ownership_status='verified'
+                               LIMIT 1
+                             ) LIMIT 1
+                           )
+                           ORDER BY created_at DESC LIMIT 20""",
+                        (_db.execute("SELECT id FROM users WHERE LOWER(email)=?", (_email.lower(),)).fetchone()["id"], _row["address"]),
+                    ).fetchall()
+                    _balance_row = _db.execute(
+                        """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
+                                  THEN amount_sats ELSE -amount_sats END),0) AS balance_sats
+                           FROM bitcoin_ledger_entries
+                           WHERE user_id=(SELECT id FROM users WHERE LOWER(email)=?)""",
+                        (_email.lower(),),
+                    ).fetchone()
+                    _balance_sats = int(_balance_row["balance_sats"] or 0)
+                    _receiving_enabled = bool(
+                        ENABLE_DEPOSITS
+                        and ENABLE_FYSTACK_BTC_DEPOSITS
+                        and ENABLE_FYSTACK_BTC_SETTLEMENT
+                    )
+                    _address = str(_row["address"] or "").strip()
+                    _address_preview = (_address[:8] + "…" + _address[-6:]) if len(_address) > 20 else "Assigned"
+                    _transaction_rows = [{
+                        "provider_transaction_id": str(item["provider_transaction_id"]),
+                        "tx_hash": item["tx_hash"],
+                        "amount_sats": int(item["amount_sats"]),
+                        "amount_btc": format(Decimal(int(item["amount_sats"])) / Decimal(100_000_000), ".8f"),
+                        "block_height": item["block_height"],
+                        "created_at": item["created_at"],
+                    } for item in _entries]
+                    _db.close()
+                    return self._json(200, {
+                        "ok": True,
+                        "wallet_status": "receiving_enabled" if _receiving_enabled else "assigned_not_receiving",
+                        "wallet_type": str(_row["wallet_type"] or "standard"),
+                        "wallet_purpose": str(_row["wallet_purpose"] or "user"),
+                        "network": "BTC_MAINNET",
+                        "asset": "BTC",
+                        "receiving_enabled": _receiving_enabled,
+                        "address": _address if _receiving_enabled else None,
+                        "address_preview": _address_preview,
+                        "balance_sats": _balance_sats,
+                        "balance_btc": format(Decimal(_balance_sats) / Decimal(100_000_000), ".8f"),
+                        "transactions": _transaction_rows,
+                        "message": "Bitcoin receiving is active. Send only BTC on Bitcoin Mainnet." if _receiving_enabled else "Your Bitcoin Hyper wallet is assigned, but deposit receiving and settlement are not enabled yet. Do not send BTC to this address.",
+                    })
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"error": "Bitcoin wallet status is temporarily unavailable."})
+
             if path == "/api/bitcoin/deposit-address" and method == "GET":
                 if not (ENABLE_FYSTACK_BTC_DEPOSITS and ENABLE_FYSTACK_BTC_SETTLEMENT):
                     return self._json(503, {"error": "Bitcoin deposits are not active. Do not send funds to a previously saved address."})
