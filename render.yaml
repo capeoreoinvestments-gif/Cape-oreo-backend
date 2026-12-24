@@ -31,6 +31,14 @@ services:
         value: https://1investor.capeoreoinvestments.workers.dev
       - key: SUPPORT_EMAIL
         value: capeoreoinvestments@gmail.com
+      - key: FYSTACK_API_KEY
+        sync: false
+      - key: FYSTACK_API_SECRET
+        sync: false
+      - key: FYSTACK_WORKSPACE_ID
+        sync: false
+      - key: FYSTACK_WEBHOOK_PUBLIC_KEY
+        sync: false
       - key: AUTO_APPROVE
         value: "false"
       - key: REQUIRE_OWNER_APPROVAL

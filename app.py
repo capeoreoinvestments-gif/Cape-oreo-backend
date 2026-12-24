@@ -33,6 +33,10 @@ Env vars (set on Render, never in frontend):
 import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math
 import psycopg
 from argon2 import PasswordHasher
+from fystack_webhooks import (
+    FystackWebhookIdempotencyConflict, FystackWebhookPayloadError,
+    store_verified_webhook, verify_fystack_webhook,
+)
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
@@ -1092,6 +1096,50 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(value, dict):
             raise ValueError("Request body must be a JSON object")
         return value
+
+    def _fystack_webhook(self, body):
+        # Fystack server-to-server ingress. Only verified events enter the inbox;
+        # this route never credits deposits, approves withdrawals, or broadcasts.
+        workspace_id = os.environ.get("FYSTACK_WORKSPACE_ID", "").strip()
+        public_key = os.environ.get("FYSTACK_WEBHOOK_PUBLIC_KEY", "").strip()
+        if not workspace_id or not public_key:
+            return self._json(503, {"error": "Fystack webhook verification is not configured"})
+        signature = self.headers.get("x-webhook-signature", "")
+        event_header = self.headers.get("x-webhook-event", "")
+        if not signature or not event_header:
+            return self._json(400, {"error": "Fystack webhook signature and event headers are required"})
+        if not verify_fystack_webhook(body, signature, public_key):
+            return self._json(401, {"error": "Invalid Fystack webhook signature"})
+
+        db = None
+        try:
+            db = get_db()
+            result = store_verified_webhook(db, workspace_id, body, event_header)
+            db.close()
+            db = None
+        except FystackWebhookPayloadError as exc:
+            if db:
+                try: db.close()
+                except Exception: pass
+            return self._json(400, {"error": str(exc)})
+        except FystackWebhookIdempotencyConflict:
+            if db:
+                try: db.close()
+                except Exception: pass
+            return self._json(409, {"error": "Fystack webhook idempotency conflict"})
+        except Exception:
+            if db:
+                try: db.rollback(); db.close()
+                except Exception: pass
+            return self._json(503, {"error": "Fystack webhook inbox is temporarily unavailable"})
+
+        return self._json(200, {
+            "ok": True,
+            "received": True,
+            "duplicate": result["duplicate"],
+            "processing_status": "received",
+        })
+
     def _auth_email(self):
         h = self.headers.get("Authorization", "")
         if not h.startswith("Bearer "):
@@ -1224,6 +1272,8 @@ class H(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         try:
             body = self._body() if method in ("POST", "PUT") else {}
+            if path == "/api/webhooks/fystack" and method == "POST":
+                return self._fystack_webhook(body)
             # Root - friendly status for visiting backend URL directly (API-only, no homepage)
             if path == "/" and method == "GET":
                 return self._json(200, {"ok": True, "service": "Cape Oreo backend", "status": "ok", "api": "/api/health", "frontend": "https://1investor.capeoreoinvestments.workers.dev", "note": "This is an API server. The website lives on Cloudflare. Use /api/health to check health."})

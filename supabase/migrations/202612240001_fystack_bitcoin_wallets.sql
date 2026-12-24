@@ -40,7 +40,9 @@ CREATE TABLE IF NOT EXISTS fystack_webhook_inbox (
   workspace_id TEXT NOT NULL,
   event_name TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
+  provider_resource_id TEXT NOT NULL,
   payload_sha256 TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
   signature_verified INTEGER NOT NULL DEFAULT 0,
   processing_status TEXT NOT NULL DEFAULT 'received'
     CHECK (processing_status IN ('received','processed','ignored','failed')),
