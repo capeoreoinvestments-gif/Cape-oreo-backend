@@ -33,7 +33,7 @@ class Cursor:
 
 
 class MultiChainDB:
-    def __init__(self, binding=None):
+    def __init__(self, binding=None, cached_addresses=None):
         self.binding = binding or {
             "binding_id": "binding-1",
             "user_id": "user-1",
@@ -46,6 +46,7 @@ class MultiChainDB:
         self.commits = 0
         self.rollbacks = 0
         self.saved = []
+        self.cached_addresses = cached_addresses or []
 
     def execute(self, sql, params=()):
         self.calls.append((sql, params))
@@ -54,6 +55,8 @@ class MultiChainDB:
         if "INSERT INTO fystack_deposit_addresses" in sql:
             self.saved.append(params)
             return Cursor(rowcount=1)
+        if "FROM fystack_deposit_addresses" in sql:
+            return Cursor(rows=self.cached_addresses)
         if "FROM crypto_ledger_entries" in sql or "FROM bitcoin_ledger_entries" in sql:
             return Cursor(rows=[])
         return Cursor()
@@ -201,6 +204,65 @@ class MultiChainCustomerAddressTests(unittest.TestCase):
         self.assertEqual(len(result[1]["addresses"]), 5)
         self.assertTrue(all(item["address_available"] for item in result[1]["addresses"]))
         self.assertTrue(all(not item["receiving_enabled"] for item in result[1]["addresses"]))
+
+    def test_unhealthy_rpc_does_not_hide_existing_fystack_deposit_addresses(self):
+        lookup_db = MultiChainDB()
+        persist_db = MultiChainDB()
+        provider = MultiChainFystack()
+        provider.networks[1]["is_rpc_active"] = False
+        provider.networks[1]["rpc_health_status"] = "unhealthy"
+        request = Request()
+
+        with patch.object(backend.H, "_request_guard", return_value=None):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "_email_is_verified", return_value=True):
+                        with patch.object(backend, "FystackClient", return_value=provider):
+                            with patch.object(backend, "get_db", side_effect=[lookup_db, persist_db]):
+                                result = backend.H._route(request, "GET")
+
+        self.assertEqual(result[0], 200)
+        rows = result[1]["addresses"]
+        by_symbol = {row["symbol"]: row for row in rows}
+        self.assertIn("ETH", by_symbol)
+        self.assertIn("USDC", by_symbol)
+        self.assertFalse(by_symbol["ETH"]["receiving_enabled"])
+        self.assertFalse(by_symbol["USDC"]["receiving_enabled"])
+        self.assertEqual(by_symbol["ETH"]["address_source"], "fystack_production")
+        self.assertTrue(any("monitoring is temporarily unavailable" in warning for warning in result[1]["warnings"]))
+
+    def test_saved_customer_addresses_remain_visible_when_provider_catalog_is_unavailable(self):
+        saved_address = {
+            "network_code": "BASE_MAINNET",
+            "provider_network_id": "42345678-1234-1234-1234-123456789012",
+            "provider_asset_id": "53345678-1234-1234-1234-123456789012",
+            "asset_symbol": "USDC",
+            "asset_name": "USD Coin",
+            "asset_decimals": 6,
+            "address_type": "evm",
+            "address": "0x" + "a" * 40,
+        }
+        lookup_db = MultiChainDB()
+        persist_db = MultiChainDB(cached_addresses=[saved_address])
+        provider = MultiChainFystack()
+        provider.networks = []
+        request = Request()
+
+        with patch.object(backend.H, "_request_guard", return_value=None):
+            with patch.object(backend, "ENABLE_FYSTACK_BTC_DEPOSITS", True):
+                with patch.object(backend, "ENABLE_FYSTACK_BTC_SETTLEMENT", True):
+                    with patch.object(backend, "_email_is_verified", return_value=True):
+                        with patch.object(backend, "FystackClient", return_value=provider):
+                            with patch.object(backend, "get_db", side_effect=[lookup_db, persist_db]):
+                                result = backend.H._route(request, "GET")
+
+        self.assertEqual(result[0], 200)
+        self.assertEqual(len(result[1]["addresses"]), 1)
+        row = result[1]["addresses"][0]
+        self.assertEqual(row["symbol"], "USDC")
+        self.assertEqual(row["address_source"], "fystack_saved")
+        self.assertTrue(row["address_available"])
+        self.assertFalse(row["receiving_enabled"])
 
     def test_customer_without_verified_hyper_wallet_gets_no_addresses(self):
         lookup_db = MultiChainDB(binding=None)
