@@ -1222,6 +1222,20 @@ def send_email(to, subject, body):
     except Exception as e:
         return {"email_sent": False, "provider": "smtp", "reason": f"{type(e).__name__}: {str(e)[:250]}"}
 
+def email_provider_configured():
+    """Check required mail settings without exposing secret values or sending mail."""
+    provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
+    if provider == "gmail_api":
+        credentials_ready = all(os.environ.get(key, "").strip() for key in (
+            "GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET", "GMAIL_REFRESH_TOKEN"
+        ))
+        sender_ready = bool((os.environ.get("GMAIL_SENDER", "") or os.environ.get("SMTP_USER", "")).strip())
+        return credentials_ready and sender_ready
+    if provider == "smtp":
+        return all(os.environ.get(key, "").strip() for key in ("SMTP_HOST", "SMTP_USER", "SMTP_PASS"))
+    return False
+
+
 def fetch_json(url, timeout=12, headers=None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": "CapeOreo/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -4607,12 +4621,7 @@ class H(BaseHTTPRequestHandler):
                         pass
                     return self._json(503, {"ok": False, "status": "database_unavailable"})
                 _email_provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
-                _email_configured = (
-                    bool(os.environ.get("GMAIL_CLIENT_ID") and os.environ.get("GMAIL_CLIENT_SECRET") and os.environ.get("GMAIL_REFRESH_TOKEN"))
-                    if _email_provider == "gmail_api"
-                    else bool(os.environ.get("SMTP_HOST") and os.environ.get("SMTP_USER") and os.environ.get("SMTP_PASS"))
-                    if _email_provider == "smtp" else False
-                )
+                _email_configured = email_provider_configured()
                 return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "email_provider": _email_provider, "email_configured": _email_configured, "smtp_configured": bool(os.environ.get("SMTP_HOST")) if _email_provider == "smtp" else False, "time": now_iso()})
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
@@ -6051,7 +6060,8 @@ class H(BaseHTTPRequestHandler):
 
     def _resend_verification(self, body):
         # Generic response prevents account enumeration. Only unverified accounts
-        # receive a fresh link; old outstanding tokens are invalidated.
+        # receive a fresh link. Keep old tokens valid until the replacement email
+        # has actually been accepted by the configured mail provider.
         ip = self._ip()
         if rate_limited(ip, "resend_verification", 5, 3600):
             return self._json(429, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
@@ -6063,16 +6073,63 @@ class H(BaseHTTPRequestHandler):
         if not row or bool(row["email_verified"]):
             db.close()
             return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link will be sent."})
+
         token = secrets.token_urlsafe(32)
+        token_hash = token_digest(token)
         exp = time.time() + 24 * 3600
-        db.execute("DELETE FROM email_verifications WHERE email=?", (email,))
-        db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso()))
+        db.execute(
+            "INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)",
+            (email, token_hash, exp, now_iso()),
+        )
         db.commit()
         db.close()
+
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
-        sent = send_email(email, "Verify your Cape Oreo account", f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.")
+        try:
+            sent = send_email(
+                email,
+                "Verify your Cape Oreo account",
+                f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.",
+            )
+        except Exception:
+            sent = {"email_sent": False, "provider": os.environ.get("EMAIL_PROVIDER", "gmail_api"), "reason": "Mail provider request failed."}
+
         if not sent.get("email_sent"):
-            return self._json(503, {"ok": False, "message": "Verification email could not be sent. Please try again later.", "email_note": sent.get("reason", "Mail delivery failed.")})
+            # Remove only the token whose email failed. Any earlier link remains usable.
+            try:
+                cleanup = get_db()
+                cleanup.execute(
+                    "DELETE FROM email_verifications WHERE email=? AND token=?",
+                    (email, token_hash),
+                )
+                cleanup.commit()
+                cleanup.close()
+            except Exception:
+                try:
+                    cleanup.close()
+                except Exception:
+                    pass
+            return self._json(503, {
+                "ok": False,
+                "code": "EMAIL_DELIVERY_UNAVAILABLE",
+                "message": "Verification email could not be sent. Any previously issued verification link remains valid.",
+                "email_note": sent.get("reason", "Mail delivery failed."),
+            })
+
+        # Provider accepted the new message. Now invalidate older outstanding links.
+        try:
+            cleanup = get_db()
+            cleanup.execute(
+                "DELETE FROM email_verifications WHERE email=? AND token<>?",
+                (email, token_hash),
+            )
+            cleanup.commit()
+            cleanup.close()
+        except Exception:
+            try:
+                cleanup.close()
+            except Exception:
+                pass
         return self._json(200, {"ok": True, "message": "If the account needs verification, a fresh link has been sent."})
 
     def _verify_email(self, body):
