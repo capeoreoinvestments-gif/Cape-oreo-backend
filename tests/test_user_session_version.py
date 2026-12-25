@@ -37,6 +37,20 @@ class UserSessionVersionTests(unittest.TestCase):
         self.keys_patch.stop()
         self.key_patch.stop()
 
+    def test_new_customer_sessions_last_exactly_fourteen_days(self):
+        issued_at = 1_800_000_000
+        expected_ttl = 14 * 24 * 60 * 60
+        with patch.object(backend.time, "time", return_value=issued_at):
+            token = backend.make_token("member@example.com", session_version=3)
+        expiry = int(token.split(".")[-3])
+        self.assertEqual(backend.USER_SESSION_TTL_SECONDS, expected_ttl)
+        self.assertEqual(expiry, issued_at + expected_ttl)
+
+        with patch.object(backend.time, "time", return_value=expiry - 1):
+            self.assertEqual(backend._verify_user_token(token), ("member@example.com", 3))
+        with patch.object(backend.time, "time", return_value=expiry):
+            self.assertIsNone(backend._verify_user_token(token))
+
     def test_signed_tokens_include_the_account_session_version(self):
         token = backend.make_token("member@example.com", session_version=7)
         self.assertEqual(backend._verify_user_token(token), ("member@example.com", 7))

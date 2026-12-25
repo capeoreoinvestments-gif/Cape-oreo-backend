@@ -637,7 +637,9 @@ def token_digest(token):
     return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
 
 
-# --- User sessions: HMAC signed, 7 day expiry, per-account revocation version ---
+# --- User sessions: HMAC signed, 14 day expiry, per-account revocation version ---
+USER_SESSION_TTL_SECONDS = 14 * 24 * 60 * 60
+
 def make_token(email, session_version=0):
     key = _active_signing_key()
     if not key:
@@ -646,7 +648,7 @@ def make_token(email, session_version=0):
         version = max(0, int(session_version or 0))
     except (TypeError, ValueError):
         version = 0
-    exp = int(time.time()) + 7*24*3600
+    exp = int(time.time()) + USER_SESSION_TTL_SECONDS
     payload = f"v2.{email}.{exp}.{version}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
@@ -1221,6 +1223,23 @@ def send_email(to, subject, body):
         return {"email_sent": True, "provider": "smtp"}
     except Exception as e:
         return {"email_sent": False, "provider": "smtp", "reason": f"{type(e).__name__}: {str(e)[:250]}"}
+
+def _log_email_delivery(event, result):
+    """Log provider outcomes without recipient addresses, bodies, links or secrets."""
+    result = result if isinstance(result, dict) else {}
+    provider = re.sub(r"[^a-z0-9_-]", "", str(result.get("provider", "unknown")).lower())[:32] or "unknown"
+    message_id_present = bool(result.get("provider_message_id"))
+    if result.get("email_sent"):
+        print("[email] %s_accepted provider=%s message_id_present=%s" % (
+            event, provider, message_id_present
+        ), flush=True)
+        return
+    reason = str(result.get("reason", "unspecified provider failure"))
+    reason = re.sub(r"(?i)\b(access_token|refresh_token|client_secret|password|authorization|token)\b\s*[:=]\s*[^,\s]+", r"\1=[redacted]", reason)
+    print("[email] %s_failed provider=%s reason=%s" % (
+        event, provider, reason[:280]
+    ), flush=True)
+
 
 def email_provider_configured():
     """Check required mail settings without exposing secret values or sending mail."""
@@ -6010,6 +6029,7 @@ class H(BaseHTTPRequestHandler):
         db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso())); db.commit(); db.close()
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nNo return is promised. Review the written terms and risk disclosure before making a decision.")
+        _log_email_delivery("verification_registration", em)
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
@@ -6094,6 +6114,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             sent = {"email_sent": False, "provider": os.environ.get("EMAIL_PROVIDER", "gmail_api"), "reason": "Mail provider request failed."}
 
+        _log_email_delivery("verification_resend", sent)
         if not sent.get("email_sent"):
             # Remove only the token whose email failed. Any earlier link remains usable.
             try:

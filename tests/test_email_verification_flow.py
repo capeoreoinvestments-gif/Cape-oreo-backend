@@ -113,6 +113,41 @@ class ResendVerificationTests(unittest.TestCase):
         self.assertTrue(lookup_and_insert.committed)
         self.assertTrue(cleanup.committed)
 
+    def test_email_delivery_log_redacts_provider_credentials(self):
+        with patch("builtins.print") as log:
+            backend._log_email_delivery(
+                "verification_resend",
+                {
+                    "email_sent": False,
+                    "provider": "gmail_api",
+                    "reason": "access_token=abc123 refresh_token:refresh456 client_secret=secret789 invalid_grant",
+                },
+            )
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("invalid_grant", logged)
+        self.assertNotIn("abc123", logged)
+        self.assertNotIn("refresh456", logged)
+        self.assertNotIn("secret789", logged)
+        self.assertIn("[redacted]", logged)
+
+    def test_failed_resend_logs_provider_reason_without_recipient_or_token(self):
+        lookup_and_insert = FakeDB(self.user)
+        cleanup = FakeDB()
+        patches = self._common_patches(
+            [lookup_and_insert, cleanup],
+            {"email_sent": False, "provider": "gmail_api", "reason": "Google OAuth token exchange failed (HTTP 400): invalid_grant"},
+        )
+        with patch("builtins.print") as log, patches[0], patches[1], patches[2], patches[3], patches[4], patches[5]:
+            result = backend.H._resend_verification(Request(), {"email": "member@example.com"})
+        self.assertEqual(result[0], 503)
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("verification_resend_failed", logged)
+        self.assertIn("gmail_api", logged)
+        self.assertIn("invalid_grant", logged)
+        self.assertNotIn("member@example.com", logged)
+        self.assertNotIn("new-one-time-token", logged)
+        self.assertNotIn("Verify your account:", logged)
+
     def test_successful_resend_invalidates_older_tokens_only_after_provider_accepts(self):
         lookup_and_insert = FakeDB(self.user)
         cleanup = FakeDB()
