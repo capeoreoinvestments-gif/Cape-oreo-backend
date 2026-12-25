@@ -2421,21 +2421,21 @@ class H(BaseHTTPRequestHandler):
 
                 _networks = list(_network_by_id.values())
                 if not _networks:
-                    return self._json(502, {
-                        "error": "The wallet service could not return supported mainnet networks. Please refresh again shortly.",
-                        "addresses": [],
-                        "warnings": _warnings[:10],
-                    })
+                    # Continue to the saved-address lookup below. A temporary
+                    # provider catalog outage must not erase customer addresses.
+                    _warnings.append("The live network catalog is temporarily unavailable; saved addresses are being shown.")
 
                 def _fetch_network_assets(_network):
                     _network_code = str(_network.get("internal_code") or "").upper()
-                    if (
-                        _network.get("is_testnet") is True
-                        or _network.get("disabled") is True
-                        or _network.get("is_rpc_active") is not True
-                        or str(_network.get("rpc_health_status") or "").lower() != "healthy"
-                    ):
-                        return _network, [], _network_code + ": network is temporarily unavailable"
+                    if _network.get("is_testnet") is True or _network.get("disabled") is True:
+                        return _network, [], _network_code + ": network is disabled or not a mainnet"
+                    # Address retrieval and deposit monitoring are separate. A
+                    # temporarily unhealthy RPC must not hide a previously assigned
+                    # customer address; it is shown with receiving_enabled=false.
+                    _network_monitoring_healthy = (
+                        _network.get("is_rpc_active") is True
+                        and str(_network.get("rpc_health_status") or "").lower() == "healthy"
+                    )
                     _network_id = str(_network.get("id") or "")
                     if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", _network_id):
                         return _network, [], ""
@@ -2447,7 +2447,10 @@ class H(BaseHTTPRequestHandler):
                             limit=1000,
                             offset=0,
                         )
-                        return _network, _assets, ""
+                        _network_warning = "" if _network_monitoring_healthy else (
+                            _network_code + ": address lookup is available, but deposit monitoring is temporarily unavailable"
+                        )
+                        return _network, _assets, _network_warning
                     except Exception:
                         return _network, [], _network_code + ": supported asset list temporarily unavailable"
 
@@ -2482,6 +2485,12 @@ class H(BaseHTTPRequestHandler):
                     if _catalog_warning:
                         _warnings.append(_catalog_warning)
                     _network_code = str(_network.get("internal_code") or "").upper()
+                    _network_monitoring_healthy = (
+                        _network.get("is_rpc_active") is True
+                        and str(_network.get("rpc_health_status") or "").lower() == "healthy"
+                        and _network.get("is_testnet") is not True
+                        and _network.get("disabled") is not True
+                    )
                     _native_symbol = _native_symbols.get(_network_code)
                     _expected_address_type = _address_types.get(_network_code)
                     if not _native_symbol or not _expected_address_type:
@@ -2529,6 +2538,7 @@ class H(BaseHTTPRequestHandler):
                             "asset_name": str(_asset.get("name") or _symbol),
                             "decimals": _decimals,
                             "address_type": _expected_address_type,
+                            "network_monitoring_healthy": _network_monitoring_healthy,
                         })
 
                 def _resolve_wallet_asset(_item):
@@ -2575,13 +2585,8 @@ class H(BaseHTTPRequestHandler):
 
                 _warnings = _warnings[:10]
 
-                if not _fresh_rows:
-                    return self._json(503, {
-                        "error": "No whitelisted, healthy Fystack mainnet deposit assets are available for this Hyper wallet.",
-                        "wallet_status": "provisioned_assets_unavailable",
-                        "addresses": [],
-                        "warnings": _warnings[:10],
-                    })
+                # Continue with the saved Fystack address records even when a live
+                # catalog or individual address lookup is temporarily unavailable.
                 _db = None
                 try:
                     _db = get_db()
@@ -2648,6 +2653,15 @@ class H(BaseHTTPRequestHandler):
                         (str(row["provider_network_id"]),str(row["provider_asset_id"])): int(row["reserved_base_units"] or 0)
                         for row in _reserved_rows
                     }
+                    _cached_address_rows = _db.execute(
+                        """SELECT network_code,provider_network_id,provider_asset_id,
+                                  asset_symbol,asset_name,asset_decimals,address_type,address
+                           FROM fystack_deposit_addresses
+                           WHERE wallet_binding_id=? AND user_id=? AND workspace_id=?
+                             AND status='active'
+                           ORDER BY asset_symbol,network_code""",
+                        (str(_binding["binding_id"]),str(_binding["user_id"]),_workspace),
+                    ).fetchall()
                     _db.close(); _db = None
                 except Exception:
                     if _db:
@@ -2665,9 +2679,64 @@ class H(BaseHTTPRequestHandler):
                     _item["available_base_units"] = str(_available_units)
                     _item["balance"] = format(Decimal(_base_units) / (Decimal(10) ** _item["decimals"]), "f")
                     _item["available_balance"] = format(Decimal(_available_units) / (Decimal(10) ** _item["decimals"]), "f")
-                    _item["receiving_enabled"] = _crypto_deposits_enabled
+                    _item["receiving_enabled"] = bool(
+                        _crypto_deposits_enabled and _item.get("network_monitoring_healthy") is True
+                    )
                     _item["address_available"] = True
                     _item["address_source"] = "fystack_production"
+
+                _fresh_keys = {
+                    (str(item["network_code"]),str(item["asset_id"]))
+                    for item in _fresh_rows
+                }
+                for _cached in _cached_address_rows:
+                    _cached_key = (str(_cached["network_code"]),str(_cached["provider_asset_id"]))
+                    if _cached_key in _fresh_keys:
+                        continue
+                    _cached_network = _network_by_id.get(str(_cached["provider_network_id"]))
+                    if _cached_network and (
+                        _cached_network.get("is_testnet") is True
+                        or _cached_network.get("disabled") is True
+                    ):
+                        continue
+                    _decimals = int(_cached["asset_decimals"] or 0)
+                    _base_units = _balance_by_asset.get(_cached_key,0)
+                    _reserved_units = _reserved_by_asset.get(
+                        (str(_cached["provider_network_id"]),str(_cached["provider_asset_id"])),0
+                    )
+                    _available_units = max(0,_base_units-_reserved_units)
+                    _symbol = str(_cached["asset_symbol"] or "").upper()
+                    _fresh_rows.append({
+                        "network_code": str(_cached["network_code"]),
+                        "network_name": str((_cached_network or {}).get("name") or str(_cached["network_code"]).replace("_"," ").title()),
+                        "network_id": str(_cached["provider_network_id"]),
+                        "asset_id": str(_cached["provider_asset_id"]),
+                        "symbol": _symbol,
+                        "asset_name": str(_cached["asset_name"] or _symbol),
+                        "decimals": _decimals,
+                        "address_type": str(_cached["address_type"]),
+                        "address": str(_cached["address"]),
+                        "qr_code": "",
+                        "balance_base_units": str(_base_units),
+                        "reserved_base_units": str(_reserved_units),
+                        "available_base_units": str(_available_units),
+                        "balance": format(Decimal(_base_units) / (Decimal(10) ** _decimals), "f"),
+                        "available_balance": format(Decimal(_available_units) / (Decimal(10) ** _decimals), "f"),
+                        "receiving_enabled": False,
+                        "address_available": True,
+                        "address_source": "fystack_saved",
+                        "network_monitoring_healthy": False,
+                    })
+
+                if not _fresh_rows:
+                    return self._json(503, {
+                        "ok": False,
+                        "wallet_status": "provisioned_assets_unavailable",
+                        "addresses": [],
+                        "warnings": _warnings[:10],
+                        "message": "No currently available or previously assigned Fystack mainnet addresses were found for this wallet.",
+                    })
+
                 return self._json(200, {
                     "ok": True,
                     "wallet_status": "receiving_enabled" if _crypto_deposits_enabled else "address_available",
