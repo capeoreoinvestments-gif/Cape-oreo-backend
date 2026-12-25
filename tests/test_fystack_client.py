@@ -250,6 +250,33 @@ class FystackClientTests(unittest.TestCase):
                 "not-a-uuid",
             )
 
+    def test_generic_crypto_withdrawal_uses_provider_request_and_idempotency_key(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        wallet_id = "12345678-1234-1234-1234-123456789012"
+        asset_id = "32345678-1234-1234-1234-123456789012"
+        request_id = "42345678-1234-1234-1234-123456789012"
+        recipient = "0x" + "a" * 40
+        with patch.object(client, "request", return_value={"id": "provider-withdrawal"}) as request:
+            client.request_crypto_withdrawal(wallet_id, asset_id, "1.2500", recipient, request_id)
+        request.assert_called_once_with(
+            "POST",
+            "/wallets/" + wallet_id + "/request-withdrawal",
+            {"asset_id": asset_id, "amount": "1.2500", "recipient_address": recipient},
+            idempotency_key=request_id,
+        )
+
+    def test_generic_crypto_withdrawal_rejects_invalid_wallet_amount_and_idempotency(self):
+        client = FystackClient("key", "secret", "workspace-id")
+        wallet_id = "12345678-1234-1234-1234-123456789012"
+        asset_id = "32345678-1234-1234-1234-123456789012"
+        request_id = "42345678-1234-1234-1234-123456789012"
+        with self.assertRaises(ValueError):
+            client.request_crypto_withdrawal("bad-id", asset_id, "1", "0x" + "a" * 40, request_id)
+        with self.assertRaises(ValueError):
+            client.request_crypto_withdrawal(wallet_id, asset_id, "NaN", "0x" + "a" * 40, request_id)
+        with self.assertRaises(ValueError):
+            client.request_crypto_withdrawal(wallet_id, asset_id, "1", "0x" + "a" * 40, "not-a-uuid")
+
     def test_get_btc_withdrawal_status_is_read_only(self):
         client = FystackClient("key", "secret", "workspace-id")
         wallet_id = "12345678-1234-1234-1234-123456789012"
