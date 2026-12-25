@@ -1235,7 +1235,7 @@ def _log_email_delivery(event, result):
         ), flush=True)
         return
     reason = str(result.get("reason", "unspecified provider failure"))
-    reason = re.sub(r"(?i)(access_token|refresh_token|client_secret|password|authorization|token)\\s*[:=]\\s*[^,\\s]+", r"\\1=[redacted]", reason)
+    reason = re.sub(r"(?i)\b(access_token|refresh_token|client_secret|password|authorization|token)\b\s*[:=]\s*[^,\s]+", r"\1=[redacted]", reason)
     print("[email] %s_failed provider=%s reason=%s" % (
         event, provider, reason[:280]
     ), flush=True)

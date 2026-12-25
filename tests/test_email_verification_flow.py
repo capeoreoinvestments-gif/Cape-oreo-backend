@@ -113,6 +113,23 @@ class ResendVerificationTests(unittest.TestCase):
         self.assertTrue(lookup_and_insert.committed)
         self.assertTrue(cleanup.committed)
 
+    def test_email_delivery_log_redacts_provider_credentials(self):
+        with patch("builtins.print") as log:
+            backend._log_email_delivery(
+                "verification_resend",
+                {
+                    "email_sent": False,
+                    "provider": "gmail_api",
+                    "reason": "access_token=abc123 refresh_token:refresh456 client_secret=secret789 invalid_grant",
+                },
+            )
+        logged = " ".join(str(call.args[0]) for call in log.call_args_list)
+        self.assertIn("invalid_grant", logged)
+        self.assertNotIn("abc123", logged)
+        self.assertNotIn("refresh456", logged)
+        self.assertNotIn("secret789", logged)
+        self.assertIn("[redacted]", logged)
+
     def test_failed_resend_logs_provider_reason_without_recipient_or_token(self):
         lookup_and_insert = FakeDB(self.user)
         cleanup = FakeDB()
