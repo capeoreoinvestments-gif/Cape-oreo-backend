@@ -321,6 +321,44 @@ class FystackClient:
             idempotency_key=idempotency_key,
         )
 
+    def request_crypto_withdrawal(
+        self,
+        wallet_id: str,
+        asset_id: str,
+        amount: str,
+        recipient_address: str,
+        idempotency_key: str,
+    ):
+        """Request a Fystack mainnet asset payout; provider approval remains mandatory."""
+        uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+        wallet_id = str(wallet_id or "").strip()
+        asset_id = str(asset_id or "").strip()
+        if not re.fullmatch(uuid_pattern, wallet_id) or not re.fullmatch(uuid_pattern, asset_id):
+            raise ValueError("Fystack wallet and asset IDs must be UUIDs.")
+        try:
+            numeric_amount = Decimal(str(amount).strip())
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValueError("Withdrawal amount must be a positive decimal string.") from None
+        if not numeric_amount.is_finite() or numeric_amount <= 0 or len(str(amount)) > 80:
+            raise ValueError("Withdrawal amount must be a positive decimal string.")
+        recipient_address = str(recipient_address or "").strip()
+        if not recipient_address or len(recipient_address) > 256:
+            raise ValueError("Withdrawal destination address is invalid.")
+        try:
+            idempotency_key = str(uuid.UUID(str(idempotency_key)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Fystack idempotency key must be a UUID.") from None
+        return self.request(
+            "POST",
+            f"/wallets/{urllib.parse.quote(wallet_id, safe='')}/request-withdrawal",
+            {
+                "asset_id": asset_id,
+                "amount": format(numeric_amount, "f"),
+                "recipient_address": recipient_address,
+            },
+            idempotency_key=idempotency_key,
+        )
+
     def get_withdrawal_status(self, wallet_id: str, withdrawal_id: str):
         uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
         wallet_id = str(wallet_id or "").strip()
