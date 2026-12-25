@@ -42,7 +42,7 @@ from fystack_webhooks import (
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 PORT = int(os.environ.get("PORT", "10000"))
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -61,6 +61,7 @@ ENABLE_WITHDRAWALS = os.environ.get("ENABLE_WITHDRAWALS", "false").lower() == "t
 ENABLE_FYSTACK_BTC_DEPOSITS = os.environ.get("ENABLE_FYSTACK_BTC_DEPOSITS", "false").lower() == "true"
 ENABLE_FYSTACK_BTC_SETTLEMENT = os.environ.get("ENABLE_FYSTACK_BTC_SETTLEMENT", "false").lower() == "true"
 ENABLE_FYSTACK_BTC_WITHDRAWALS = os.environ.get("ENABLE_FYSTACK_BTC_WITHDRAWALS", "false").lower() == "true"
+ENABLE_FYSTACK_CRYPTO_WITHDRAWALS = os.environ.get("ENABLE_FYSTACK_CRYPTO_WITHDRAWALS", "false").lower() == "true"
 
 # --- Owner hash: NO DEFAULT. DB owner_settings wins over env, so Change Passcode works. ---
 def owner_hash():
@@ -260,6 +261,40 @@ def is_bitcoin_mainnet_address(address):
     return False
 
 
+
+
+def is_crypto_mainnet_address(address, address_type):
+    """Validate a mainnet destination against the Fystack address family."""
+    value = str(address or "").strip()
+    kind = str(address_type or "").strip().lower()
+    if not value or len(value) > 256:
+        return False
+    if kind == "btc":
+        return is_bitcoin_mainnet_address(value)
+    if kind == "evm":
+        return bool(re.fullmatch(r"0x[a-fA-F0-9]{40}", value))
+    if kind == "tron":
+        return bool(re.fullmatch(r"T[1-9A-HJ-NP-Za-km-z]{33}", value))
+    if kind == "sol":
+        return bool(re.fullmatch(r"[1-9A-HJ-NP-Za-km-z]{32,44}", value))
+    return False
+
+
+def crypto_amount_to_base_units(value, decimals):
+    """Convert a decimal amount to exact integer base units without float rounding."""
+    try:
+        places = int(decimals)
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, TypeError, ValueError, AttributeError):
+        raise ValueError("Enter a valid amount.") from None
+    if places < 0 or places > 36 or not amount.is_finite() or amount <= 0:
+        raise ValueError("Enter an amount greater than zero.")
+    if len(str(value)) > 80 or max(0, -amount.normalize().as_tuple().exponent) > places:
+        raise ValueError(f"This asset supports up to {places} decimal places.")
+    scaled = amount * (Decimal(10) ** places)
+    if scaled != scaled.to_integral_value():
+        raise ValueError(f"This asset supports up to {places} decimal places.")
+    return format(amount, "f"), int(scaled)
 
 
 def btc_withdrawal_fingerprint(row):
@@ -1675,6 +1710,367 @@ class H(BaseHTTPRequestHandler):
             body = self._body() if method in ("POST", "PUT") else {}
             if path == "/api/webhooks/fystack" and method == "POST":
                 return self._fystack_webhook(body)
+            if path == "/api/crypto/withdrawal-addresses" and method == "GET":
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"ok": False, "error": "Login required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute(
+                        "SELECT id FROM users WHERE LOWER(email)=? AND email_verified=1 AND status='Success'",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"ok": False, "error": "Customer account not found"})
+                    _rows = _db.execute(
+                        """SELECT id,provider_asset_id,symbol,provider_network_id,network_code,
+                                  network_name,address_type,label,address,created_at
+                           FROM crypto_withdrawal_addresses
+                           WHERE user_id=? ORDER BY symbol,network_name,label""",
+                        (str(_user["id"]),),
+                    ).fetchall()
+                    _db.close()
+                    return self._json(200, {"ok": True, "addresses": [dict(row) for row in _rows]})
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok": False, "error": "Saved withdrawal addresses are temporarily unavailable."})
+
+            if path == "/api/crypto/withdrawal-addresses" and method == "POST":
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"ok": False, "error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"ok": False, "error": "Verify your email before saving a withdrawal address."})
+                _asset_id = str(body.get("asset_id", "") or "").strip()
+                _network_id = str(body.get("network_id", "") or "").strip()
+                _symbol = str(body.get("symbol", "") or "").strip().upper()
+                _address = str(body.get("address", "") or "").strip()
+                _label = str(body.get("label", "") or "").strip()[:60] or "My wallet"
+                _uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                if not re.fullmatch(_uuid_pattern, _asset_id) or not re.fullmatch(_uuid_pattern, _network_id):
+                    return self._json(400, {"ok": False, "error": "Select a supported asset and network."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute(
+                        "SELECT id FROM users WHERE LOWER(email)=? AND email_verified=1 AND status='Success'",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"ok": False, "error": "Customer account not found."})
+                    _asset = _db.execute(
+                        """SELECT a.wallet_binding_id,a.provider_asset_id,a.provider_network_id,
+                                  a.network_code,a.asset_symbol,a.address_type,b.ownership_status
+                           FROM fystack_deposit_addresses a
+                           JOIN fystack_wallet_bindings b
+                             ON b.id=a.wallet_binding_id AND b.user_id=a.user_id
+                           WHERE a.user_id=? AND a.provider_asset_id=? AND a.provider_network_id=?
+                             AND UPPER(a.asset_symbol)=? AND a.status='active'
+                             AND b.ownership_status='verified' AND b.wallet_purpose='user'
+                           LIMIT 1""",
+                        (str(_user["id"]),_asset_id,_network_id,_symbol),
+                    ).fetchone()
+                    if not _asset:
+                        _db.close()
+                        return self._json(400, {"ok": False, "error": "That asset and network are not active on your assigned wallet."})
+                    if not is_crypto_mainnet_address(_address, _asset["address_type"]):
+                        _db.close()
+                        return self._json(400, {"ok": False, "error": "Enter a valid destination address for the selected network."})
+                    _now = now_iso()
+                    _saved = _db.execute(
+                        """INSERT INTO crypto_withdrawal_addresses
+                           (id,user_id,wallet_binding_id,provider_asset_id,symbol,provider_network_id,
+                            network_code,network_name,address_type,label,address,created_at,updated_at)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                           ON CONFLICT (user_id,provider_asset_id,provider_network_id,address)
+                           DO UPDATE SET label=EXCLUDED.label,updated_at=EXCLUDED.updated_at
+                           RETURNING id,provider_asset_id,symbol,provider_network_id,network_code,
+                                     network_name,address_type,label,address,created_at""",
+                        (
+                            str(uuid.uuid4()),str(_user["id"]),str(_asset["wallet_binding_id"]),
+                            _asset_id,_symbol,_network_id,str(_asset["network_code"]),
+                            str(_asset["network_code"]).replace("_"," ").title(),
+                            str(_asset["address_type"]),_label,_address,_now,_now,
+                        ),
+                    ).fetchone()
+                    _db.commit()
+                    _db.close()
+                    return self._json(201, {"ok": True, "address": dict(_saved)})
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok": False, "error": "The withdrawal address could not be saved."})
+
+            if path == "/api/crypto/withdrawal-addresses/remove" and method == "POST":
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"ok": False, "error": "Login required"})
+                _address_id = str(body.get("address_id", "") or "").strip()
+                if not re.fullmatch(r"[0-9a-fA-F-]{36}", _address_id):
+                    return self._json(400, {"ok": False, "error": "Select a saved address to remove."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute("SELECT id FROM users WHERE LOWER(email)=?", (_email.lower(),)).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"ok": False, "error": "Customer account not found."})
+                    _removed = _db.execute(
+                        "DELETE FROM crypto_withdrawal_addresses WHERE id=? AND user_id=? RETURNING id",
+                        (_address_id,str(_user["id"])),
+                    ).fetchone()
+                    _db.commit()
+                    _db.close()
+                    if not _removed:
+                        return self._json(404, {"ok": False, "error": "Saved withdrawal address was not found."})
+                    return self._json(200, {"ok": True, "removed": True})
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok": False, "error": "The saved address could not be removed."})
+
+            if path == "/api/crypto/withdrawals" and method == "GET":
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"ok": False, "error": "Login required"})
+                _db = None
+                try:
+                    _db = get_db()
+                    _user = _db.execute("SELECT id FROM users WHERE LOWER(email)=?", (_email.lower(),)).fetchone()
+                    if not _user:
+                        _db.close()
+                        return self._json(404, {"ok": False, "error": "Customer account not found."})
+                    _rows = _db.execute(
+                        """SELECT id,symbol,network_code,network_name,amount,destination_address,
+                                  provider_withdrawal_id,provider_status,status,last_error_code,
+                                  created_at,updated_at,completed_at
+                           FROM fystack_crypto_withdrawal_requests
+                           WHERE user_id=? ORDER BY created_at DESC LIMIT 100""",
+                        (str(_user["id"]),),
+                    ).fetchall()
+                    _db.close()
+                    return self._json(200, {"ok": True, "withdrawals": [dict(row) for row in _rows]})
+                except Exception:
+                    if _db:
+                        try: _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok": False, "error": "Crypto withdrawal history is temporarily unavailable."})
+
+            if path == "/api/crypto/withdrawals" and method == "POST":
+                if not ENABLE_FYSTACK_CRYPTO_WITHDRAWALS:
+                    return self._json(503, {"ok": False, "error": "Crypto withdrawals are not active yet."})
+                _email = self._auth_email()
+                if not _email:
+                    return self._json(401, {"ok": False, "error": "Login required"})
+                if not _email_is_verified(_email):
+                    return self._json(403, {"ok": False, "error": "Verify your email before requesting a crypto withdrawal."})
+                _client_request_id = str(body.get("client_request_id", "") or "").strip()
+                _asset_id = str(body.get("asset_id", "") or "").strip()
+                _network_id = str(body.get("network_id", "") or "").strip()
+                _symbol = str(body.get("symbol", "") or "").strip().upper()
+                _destination = str(body.get("destination_address", "") or "").strip()
+                _uuid_pattern = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+                if (not re.fullmatch(_uuid_pattern,_client_request_id)
+                        or not re.fullmatch(_uuid_pattern,_asset_id)
+                        or not re.fullmatch(_uuid_pattern,_network_id)):
+                    return self._json(400, {"ok": False, "error": "Withdrawal request ID or selected network is invalid."})
+                if _symbol == "BTC":
+                    return self._json(400, {"ok": False, "error": "Bitcoin withdrawals use the Bitcoin withdrawal request route."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _db.execute("BEGIN")
+                    _user = _db.execute(
+                        """SELECT id FROM users WHERE LOWER(email)=? AND email_verified=1
+                           AND status='Success' FOR UPDATE""",
+                        (_email.lower(),),
+                    ).fetchone()
+                    if not _user:
+                        _db.rollback(); _db.close()
+                        return self._json(403, {"ok": False, "error": "An active verified customer account is required."})
+                    _user_id = str(_user["id"])
+                    _binding = _db.execute(
+                        """SELECT id,provider_wallet_id,workspace_id
+                           FROM fystack_wallet_bindings
+                           WHERE user_id=? AND workspace_id=? AND wallet_purpose='user'
+                             AND ownership_status='verified'
+                           LIMIT 1""",
+                        (_user_id,os.environ.get("FYSTACK_WORKSPACE_ID","").strip()),
+                    ).fetchone()
+                    if not _binding:
+                        _db.rollback(); _db.close()
+                        return self._json(409, {"ok": False, "error": "A verified customer wallet is not assigned to this account."})
+                    _asset = _db.execute(
+                        """SELECT provider_asset_id,provider_network_id,network_code,asset_symbol,
+                                  asset_decimals,address_type
+                           FROM fystack_deposit_addresses
+                           WHERE wallet_binding_id=? AND user_id=? AND provider_asset_id=?
+                             AND provider_network_id=? AND UPPER(asset_symbol)=? AND status='active'
+                           LIMIT 1""",
+                        (str(_binding["id"]),_user_id,_asset_id,_network_id,_symbol),
+                    ).fetchone()
+                    if not _asset:
+                        _db.rollback(); _db.close()
+                        return self._json(400, {"ok": False, "error": "The selected asset and network are not active on your wallet."})
+                    if not is_crypto_mainnet_address(_destination,_asset["address_type"]):
+                        _db.rollback(); _db.close()
+                        return self._json(400, {"ok": False, "error": "Enter a valid destination address for the selected network."})
+                    try:
+                        _amount, _requested_units = crypto_amount_to_base_units(body.get("amount"),int(_asset["asset_decimals"]))
+                    except ValueError as _amount_error:
+                        _db.rollback(); _db.close()
+                        return self._json(400, {"ok": False, "error": str(_amount_error)})
+                    _fingerprint = hashlib.sha256(json.dumps({
+                        "asset_id":_asset_id,"network_id":_network_id,"amount":_amount,
+                        "destination":_destination,
+                    },sort_keys=True,separators=(",",":")).encode("utf-8")).hexdigest()
+                    _client_request_id = str(uuid.UUID(_client_request_id))
+                    _existing = _db.execute(
+                        """SELECT id,provider_idempotency_key,provider_withdrawal_id,
+                                  provider_status,status,request_fingerprint,amount,symbol,
+                                  network_code,network_name,destination_address
+                           FROM fystack_crypto_withdrawal_requests
+                           WHERE user_id=? AND client_request_id=? LIMIT 1 FOR UPDATE""",
+                        (_user_id,_client_request_id),
+                    ).fetchone()
+                    if _existing:
+                        if not hmac.compare_digest(str(_existing["request_fingerprint"]),_fingerprint):
+                            _db.rollback(); _db.close()
+                            return self._json(409, {"ok": False, "error": "This request ID was already used for different withdrawal details."})
+                        if _existing["provider_withdrawal_id"] or str(_existing["status"]) not in ("submitting","submission_unknown"):
+                            _result = {
+                                "request_id":str(_existing["id"]),
+                                "provider_withdrawal_id":_existing["provider_withdrawal_id"],
+                                "provider_status":_existing["provider_status"],
+                                "status":str(_existing["status"]),
+                                "amount":str(_existing["amount"]),
+                                "symbol":str(_existing["symbol"]),
+                                "network":str(_existing["network_code"]),
+                                "destination_address":str(_existing["destination_address"]),
+                            }
+                            _db.commit(); _db.close()
+                            return self._json(200, {"ok": True, "duplicate": True, "withdrawal": _result})
+                        _record_id = str(_existing["id"])
+                        _provider_key = str(_existing["provider_idempotency_key"])
+                    else:
+                        _ledger = _db.execute(
+                            """SELECT COALESCE(SUM(CASE WHEN entry_type='credit'
+                                       THEN amount_base_units ELSE -amount_base_units END),0) AS balance_base_units
+                               FROM crypto_ledger_entries
+                               WHERE user_id=? AND wallet_binding_id=? AND provider_asset_id=?
+                                 AND provider_network_id=?""",
+                            (_user_id,str(_binding["id"]),_asset_id,_network_id),
+                        ).fetchone()
+                        _balance_units = int(_ledger["balance_base_units"] or 0)
+                        _holds = _db.execute(
+                            """SELECT COALESCE(SUM(amount_base_units),0) AS reserved_base_units
+                               FROM fystack_crypto_withdrawal_requests
+                               WHERE user_id=? AND provider_asset_id=? AND provider_network_id=?
+                                 AND status IN ('submitting','submission_unknown','pending_approval',
+                                   'queued','funding_gas','processing','executed')""",
+                            (_user_id,_asset_id,_network_id),
+                        ).fetchone()
+                        _reserved_units = int(_holds["reserved_base_units"] or 0)
+                        _available_units = max(0,_balance_units-_reserved_units)
+                        if _requested_units > _available_units:
+                            _db.rollback(); _db.close()
+                            _available = Decimal(_available_units)/(Decimal(10)**int(_asset["asset_decimals"]))
+                            return self._json(409, {
+                                "ok":False,
+                                "error":"The requested amount exceeds the available confirmed wallet balance.",
+                                "available_balance":format(_available,"f"),
+                            })
+                        _record_id = str(uuid.uuid4())
+                        _provider_key = str(uuid.uuid4())
+                        _now = now_iso()
+                        _db.execute(
+                            """INSERT INTO fystack_crypto_withdrawal_requests
+                               (id,user_id,wallet_binding_id,workspace_id,provider_wallet_id,
+                                provider_asset_id,symbol,provider_network_id,network_code,network_name,
+                                amount,amount_base_units,destination_address,client_request_id,
+                                provider_idempotency_key,status,request_fingerprint,created_at,updated_at)
+                               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'submitting',?,?,?)""",
+                            (
+                                _record_id,_user_id,str(_binding["id"]),str(_binding["workspace_id"]),
+                                str(_binding["provider_wallet_id"]),_asset_id,_symbol,_network_id,
+                                str(_asset["network_code"]),str(_asset["network_code"]).replace("_"," ").title(),
+                                _amount,_requested_units,_destination,_client_request_id,_provider_key,
+                                _fingerprint,_now,_now,
+                            ),
+                        )
+                        _db.commit()
+                    _db.close(); _db = None
+                    try:
+                        _provider_result = FystackClient().request_crypto_withdrawal(
+                            str(_binding["provider_wallet_id"]),_asset_id,_amount,_destination,_provider_key
+                        )
+                    except FystackAPIError as _provider_error:
+                        _unknown = int(getattr(_provider_error,"status",503)) >= 500
+                        _status = "submission_unknown" if _unknown else "rejected"
+                        _db = get_db()
+                        _db.execute(
+                            """UPDATE fystack_crypto_withdrawal_requests
+                               SET status=?,last_error_code=?,updated_at=? WHERE id=?""",
+                            (_status,"provider_response_unknown" if _unknown else "provider_rejected",now_iso(),_record_id),
+                        )
+                        _db.commit(); _db.close(); _db = None
+                        return self._json(202 if _unknown else 502,{
+                            "ok":bool(_unknown),"request_id":_record_id,"status":_status,
+                            "message":"The provider response is being reconciled. Refresh withdrawal history before retrying." if _unknown else "Fystack declined this request. No withdrawal was created.",
+                        })
+                    _provider_id = str((_provider_result or {}).get("id") or (_provider_result or {}).get("withdrawal_id") or "")
+                    _provider_status = str((_provider_result or {}).get("status") or "PENDING_APPROVAL").upper()
+                    _status_map = {
+                        "PENDING":"pending_approval","PENDING_APPROVAL":"pending_approval",
+                        "QUEUED":"queued","FUNDING_GAS":"funding_gas","PROCESSING":"processing",
+                        "EXECUTED":"executed","SUCCESS":"completed","FAILED":"failed",
+                        "CANCELLED":"cancelled","REJECTED":"rejected","DENIED_BY_POLICY":"rejected",
+                    }
+                    _status = _status_map.get(_provider_status,"pending_approval")
+                    _db = get_db()
+                    _db.execute(
+                        """UPDATE fystack_crypto_withdrawal_requests
+                           SET provider_withdrawal_id=?,provider_status=?,status=?,last_error_code=NULL,
+                               updated_at=?,completed_at=?
+                           WHERE id=?""",
+                        (_provider_id or None,_provider_status,_status,now_iso(),
+                         now_iso() if _status in ("completed","failed","cancelled","rejected") else None,_record_id),
+                    )
+                    _db.commit(); _db.close(); _db = None
+                    return self._json(202,{
+                        "ok":True,"request_id":_record_id,"provider_withdrawal_id":_provider_id or None,
+                        "status":_status,"provider_status":_provider_status,"symbol":_symbol,
+                        "network":str(_asset["network_code"]),"amount":_amount,
+                        "message":"Your withdrawal request has been sent to Fystack for its required approval. It has not been broadcast by Cape Oreo.",
+                    })
+                except (ValueError, InvalidOperation) as _validation_error:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(400, {"ok":False,"error":str(_validation_error)})
+                except FystackConfigurationError:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok":False,"error":"The withdrawal service is temporarily unavailable."})
+                except FystackAPIError:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok":False,"error":"The asset or wallet balance could not be refreshed. Please retry."})
+                except Exception:
+                    if _db:
+                        try: _db.rollback(); _db.close()
+                        except Exception: pass
+                    return self._json(503, {"ok":False,"error":"The crypto withdrawal request could not be processed. Check withdrawal history before retrying."})
+
             if path == "/api/bitcoin/withdrawals" and method == "POST":
                 if not (ENABLE_FYSTACK_BTC_WITHDRAWALS):
                     return self._json(503, {"error": "Bitcoin withdrawals are not active."})
@@ -2237,6 +2633,21 @@ class H(BaseHTTPRequestHandler):
                     ).fetchall()
                     for _btc_row in _btc_rows:
                         _balance_by_asset[("BTC_MAINNET",str(_btc_row["provider_asset_id"]))] = int(_btc_row["balance_sats"] or 0)
+                    _reserved_rows = _db.execute(
+                        """SELECT provider_network_id,provider_asset_id,
+                                  COALESCE(SUM(amount_base_units),0) AS reserved_base_units
+                           FROM fystack_crypto_withdrawal_requests
+                           WHERE user_id=? AND status IN (
+                             'submitting','submission_unknown','pending_approval','queued',
+                             'funding_gas','processing','executed'
+                           )
+                           GROUP BY provider_network_id,provider_asset_id""",
+                        (str(_binding["user_id"]),),
+                    ).fetchall()
+                    _reserved_by_asset = {
+                        (str(row["provider_network_id"]),str(row["provider_asset_id"])): int(row["reserved_base_units"] or 0)
+                        for row in _reserved_rows
+                    }
                     _db.close(); _db = None
                 except Exception:
                     if _db:
@@ -2247,8 +2658,13 @@ class H(BaseHTTPRequestHandler):
                 for _item in _fresh_rows:
                     _key = (_item["network_code"],_item["asset_id"])
                     _base_units = _balance_by_asset.get(_key,0)
+                    _reserved_units = _reserved_by_asset.get((str(_item["network_id"]),str(_item["asset_id"])),0)
+                    _available_units = max(0,_base_units-_reserved_units)
                     _item["balance_base_units"] = str(_base_units)
+                    _item["reserved_base_units"] = str(_reserved_units)
+                    _item["available_base_units"] = str(_available_units)
                     _item["balance"] = format(Decimal(_base_units) / (Decimal(10) ** _item["decimals"]), "f")
+                    _item["available_balance"] = format(Decimal(_available_units) / (Decimal(10) ** _item["decimals"]), "f")
                     _item["receiving_enabled"] = _crypto_deposits_enabled
                     _item["address_available"] = True
                     _item["address_source"] = "fystack_production"
@@ -2262,6 +2678,8 @@ class H(BaseHTTPRequestHandler):
                     "settlement_enabled": _crypto_deposits_enabled,
                     "addresses": _fresh_rows,
                     "warnings": _warnings[:10],
+                    "btc_withdrawals_enabled": bool(ENABLE_FYSTACK_BTC_WITHDRAWALS),
+                    "crypto_withdrawals_enabled": bool(ENABLE_FYSTACK_CRYPTO_WITHDRAWALS),
                     "refreshed_at": now_iso(),
                 })
 
