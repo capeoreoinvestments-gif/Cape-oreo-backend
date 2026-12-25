@@ -2510,7 +2510,7 @@ class H(BaseHTTPRequestHandler):
                             continue
                         if _asset.get("is_whitelisted") is not True or _asset.get("disabled") is True:
                             continue
-                        _is_native = _asset.get("is_native") is True
+                        _is_native = _asset.get("is_native") is True or _symbol == _native_symbol
                         if _is_native and _symbol != _native_symbol:
                             continue
                         if not _is_native and (_network_code == "BTC_MAINNET" or _symbol not in _supported_tokens):
