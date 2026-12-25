@@ -297,7 +297,7 @@ def crypto_amount_to_base_units(value, decimals):
     return format(amount, "f"), int(scaled)
 
 
-def btc_withdrawal_fingerprint(row)
+def btc_withdrawal_fingerprint(row):
     details = {
         "user_id": str(row["user_id"]),
         "wallet_binding_id": str(row["wallet_binding_id"]),
