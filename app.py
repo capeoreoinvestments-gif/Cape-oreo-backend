@@ -4821,6 +4821,9 @@ class H(BaseHTTPRequestHandler):
                     try:
                         if _plan.get("max") not in (None, ""): _clean_plan["max"] = max(0, float(_plan.get("max")))
                     except Exception: pass
+                    for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500)):
+                        _value = _plan.get(_key)
+                        if _value is not None: _clean_plan[_key] = str(_value)[:_limit]
                     _editor_plans.append(_clean_plan)
                 _public = {"site": _site, "texts": _texts, "faqItems": _snap.get("faqItems", []) if isinstance(_snap.get("faqItems", []), list) else [],
                            "editorPlans": _editor_plans,

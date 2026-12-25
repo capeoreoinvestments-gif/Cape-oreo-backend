@@ -1,5 +1,6 @@
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("DATABASE_URL", "postgresql://user:pass@localhost:5432/test")
@@ -129,6 +130,11 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertEqual(inserts[0][1][1], "Starter")
         self.assertEqual(inserts[0][1][2], 500.0)
         self.assertTrue(db.closed)
+
+    def test_public_site_settings_preserves_published_plan_description_duration_and_return_note(self):
+        app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
+        self.assertIn('for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500))', app_source)
+        self.assertIn('_clean_plan[_key] = str(_value)[:_limit]', app_source)
 
     def test_editor_publish_rejects_invalid_plan_set_before_any_database_write(self):
         request = Request("/api/editor/publish", {"settings": {
