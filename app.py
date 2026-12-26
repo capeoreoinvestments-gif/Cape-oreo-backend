@@ -5458,18 +5458,66 @@ class H(BaseHTTPRequestHandler):
             # ---- UPGRADE 6+17: Referral ----
             if path == "/api/referral/my" and method == "GET":
                 _em = self._auth_email()
-                if not _em: return self._json(401, {"error": "Login required"})
-                db = get_db(); _u = db.execute("SELECT referral_code FROM users WHERE email=?", (_em,)).fetchone(); _cnt = db.execute("SELECT COUNT(*) c FROM users WHERE referred_by=?", (_u["referral_code"] if _u else "",)).fetchone()["c"] if _u else 0; _earn = db.execute("SELECT COALESCE(SUM(amount),0) s FROM referral_earnings WHERE referrer_email=?", (_em,)).fetchone()["s"]; db.close()
-                return self._json(200, {"ok": True, "referral_code": _u["referral_code"] if _u else "", "referral_link": f"{FRONTEND_URL}/?ref={_u['referral_code'] if _u else ''}", "referred_count": _cnt, "total_earnings": float(_earn or 0)})
+                if not _em:
+                    return self._json(401, {"error": "Login required"})
+                _db = get_db()
+                try:
+                    _user = _db.execute(
+                        "SELECT referral_code FROM users WHERE LOWER(email)=?",
+                        (_em.lower(),),
+                    ).fetchone()
+                    if not _user or not _user["referral_code"]:
+                        return self._json(404, {"error": "Referral code not found for this account."})
+                    _code = str(_user["referral_code"]).strip().upper()
+                    _rows = _db.execute(
+                        "SELECT name,created_at,status,email_verified FROM users "
+                        "WHERE UPPER(BTRIM(referred_by))=? "
+                        "ORDER BY created_at DESC LIMIT 500",
+                        (_code,),
+                    ).fetchall()
+                    _referrals = []
+                    for _row in _rows:
+                        _verified = bool(_row["email_verified"])
+                        _active = _verified and str(_row["status"] or "").lower() in ("success", "active", "approved")
+                        _referrals.append({
+                            "name": str(_row["name"] or "New user"),
+                            "date": str(_row["created_at"] or "")[:10],
+                            "status": "Active" if _active else "Pending",
+                        })
+                finally:
+                    _db.close()
+                _active_count = sum(1 for _item in _referrals if _item["status"] == "Active")
+                return self._json(200, {
+                    "ok": True,
+                    "referral_code": _code,
+                    "referral_link": f"{FRONTEND_URL.rstrip('/')}/?ref={urllib.parse.quote(_code)}",
+                    "referred_count": len(_referrals),
+                    "active_count": _active_count,
+                    "pending_count": len(_referrals) - _active_count,
+                    "referrals": _referrals,
+                    "total_earnings": 0.0,
+                    "pending_earnings": 0.0,
+                })
             if path == "/api/referral/terms" and method == "GET":
                 return self._json(200, {"ok": True, "version": "1.0", "effective_date": now_iso()[:10], "active": False, "terms": ["The referral programme is currently inactive. Sharing a code does not create a reward or account credit.", "No referral percentage or payment is currently offered.", "Any future programme will have separately published eligibility, rate, timing and dispute terms before it becomes active.", "Self-referral is prohibited. Referral codes are validated to prevent self-referrals."]})
             if path == "/api/referral/validate" and method == "POST":
-                _code = str(body.get("referral_code","") or body.get("code","")).strip().upper(); _em = str(body.get("email","")).lower().strip()
-                if not _code: return self._json(200, {"ok": True, "valid": True, "message": "No code - proceeding without referral"})
-                db = get_db(); _owner = db.execute("SELECT email FROM users WHERE referral_code=?", (_code,)).fetchone(); db.close()
-                if not _owner: return self._json(200, {"ok": False, "valid": False, "message": "Referral code not found"})
-                if _owner["email"] == _em: return self._json(200, {"ok": False, "valid": False, "message": "Self-referral is not allowed"})
-                # v12: never return the referrer email to anyone who checks a code. Valid/invalid is enough.
+                _code = str(body.get("referral_code", "") or body.get("code", "")).strip().upper()
+                _em = str(body.get("email", "") or "").strip().lower()
+                if not _code or _code == "NONE":
+                    return self._json(200, {"ok": True, "valid": True, "message": "No code - proceeding without referral"})
+                _db = get_db()
+                try:
+                    _owner = _db.execute(
+                        "SELECT email FROM users WHERE UPPER(BTRIM(referral_code))=? LIMIT 1",
+                        (_code,),
+                    ).fetchone()
+                finally:
+                    _db.close()
+                if not _owner:
+                    return self._json(200, {"ok": False, "valid": False, "message": "Referral code not found"})
+                if _owner["email"].strip().lower() == _em:
+                    return self._json(200, {"ok": False, "valid": False, "message": "Self-referral is not allowed"})
+                # Never return the referrer's email or other account details.
                 return self._json(200, {"ok": True, "valid": True, "message": "Referral code is valid"})
             # ---- UPGRADE 7: Plans ----
             if path == "/api/plans" and method == "GET":
@@ -6062,15 +6110,31 @@ class H(BaseHTTPRequestHandler):
         if not re.match(r"\S+@\S+\.\S+", email): return self._json(400, {"error": "Valid email required"})
         if not password_meets_minimum(pw): return self._json(400, {"error": f"Password must be at least {PASSWORD_MIN_LENGTH} characters (maximum {PASSWORD_MAX_LENGTH})"})
         if not self._captcha_ok(body): return self._json(400, {"error": "Human check failed. Solve the addition and try again."})
-        # Anti-self-referral: referral code must not belong to the same email
-        _ref_code = str(body.get("referralCode","") or body.get("referredByCode","") or "").strip().upper()
-        if _ref_code and _ref_code != "NONE":
-            _dbx = get_db(); _ro = _dbx.execute("SELECT email FROM users WHERE referral_code=?", (_ref_code,)).fetchone(); _dbx.close()
-            if _ro and _ro["email"] == email: return self._json(400, {"error": "Self-referral is not allowed"})
-            if not _ro and _ref_code: pass  # unknown code -> still allow, stored as-is, validated separately
+        # Resolve referral attribution before creating the account. Unknown codes and
+        # self-referrals are rejected; an empty code simply means no referrer.
+        _ref_code = str(body.get("referralCode", "") or body.get("referredByCode", "") or "").strip().upper()
+        if _ref_code == "NONE":
+            _ref_code = ""
+        _canonical_ref_code = ""
+        if _ref_code:
+            _dbx = get_db()
+            try:
+                _ro = _dbx.execute(
+                    "SELECT email,referral_code FROM users WHERE UPPER(BTRIM(referral_code))=? LIMIT 1",
+                    (_ref_code,),
+                ).fetchone()
+            finally:
+                _dbx.close()
+            if not _ro:
+                return self._json(400, {"error": "Referral code not found. Check the code and try again."})
+            if str(_ro["email"] or "").strip().lower() == email:
+                return self._json(400, {"error": "Self-referral is not allowed"})
+            _canonical_ref_code = str(_ro["referral_code"] or "").strip().upper()
+            if not _canonical_ref_code:
+                return self._json(400, {"error": "Referral code is not available. Try again."})
         if not body.get("terms_accepted"): return self._json(422, {"error": "Terms and Risk Disclosure acceptance required"})
         if not body.get("age_confirmed"): return self._json(422, {"error": "You must confirm you are 18+"})
-        plan = str(body.get("plan","Growth")); ref_by = str(body.get("referralCode","") or body.get("referredByCode","") or "NONE")
+        plan = str(body.get("plan", "Growth")); ref_by = _canonical_ref_code or "NONE"
         status = "Success"
         db = get_db(); existing = db.execute("SELECT email FROM users WHERE email=?", (email,)).fetchone()
         if existing: db.close(); return self._json(409, {"error": "Account already exists. Try login."})
