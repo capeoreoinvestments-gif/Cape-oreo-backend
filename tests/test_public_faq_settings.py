@@ -43,6 +43,9 @@ class Request:
     def _json(self, status, payload):
         return status, payload
 
+    def _strip_secrets(self, value):
+        return backend.H._strip_secrets(self, value)
+
 
 class PublicFaqSettingsTests(unittest.TestCase):
     def fetch_snapshot(self, saved_snapshot):
