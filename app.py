@@ -400,8 +400,9 @@ def _postgres_conninfo():
 
 class PostgresConnection:
     """Small compatibility layer for existing handlers, backed only by PostgreSQL."""
-    def __init__(self):
-        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=10, sslmode=os.environ.get("DB_SSLMODE", "require"), options="-c statement_timeout=30000 -c lock_timeout=5000", application_name="cape-oreo-investing")
+    def __init__(self, connect_timeout=10, statement_timeout_ms=30000, lock_timeout_ms=5000):
+        options = f"-c statement_timeout={int(statement_timeout_ms)} -c lock_timeout={int(lock_timeout_ms)}"
+        self.conn = psycopg.connect(_postgres_conninfo(), row_factory=hybrid_row, connect_timeout=connect_timeout, sslmode=os.environ.get("DB_SSLMODE", "require"), options=options, application_name="cape-oreo-investing")
         self._last_changes = 0
     def execute(self, sql, params=()):
         statement = sql.strip()
@@ -430,7 +431,12 @@ class PostgresConnection:
     def rollback(self): self.conn.rollback()
     def close(self): self.conn.close()
 
-def get_db(): return PostgresConnection()
+def get_db(connect_timeout=10, statement_timeout_ms=30000, lock_timeout_ms=5000):
+    return PostgresConnection(
+        connect_timeout=connect_timeout,
+        statement_timeout_ms=statement_timeout_ms,
+        lock_timeout_ms=lock_timeout_ms,
+    )
 
 def init_db():
     db = get_db()
@@ -4627,10 +4633,15 @@ class H(BaseHTTPRequestHandler):
                     "trading_enabled": False, "identity_verification_enabled": False, "referral_rewards_enabled": False,
                     "payout_records": "manual_owner_attestation_only"})
             if path == "/api/health" and method == "GET":
-                # Public health response: verify PostgreSQL without exposing customer data.
+                # Keep Render's five-second health check independent of owner settings.
+                # One bounded database probe is sufficient to verify service readiness.
                 _health_db = None
                 try:
-                    _health_db = get_db()
+                    _health_db = get_db(
+                        connect_timeout=3,
+                        statement_timeout_ms=2000,
+                        lock_timeout_ms=1000,
+                    )
                     _health_db.execute("SELECT 1").fetchone()
                     _health_db.close()
                 except Exception:
@@ -4639,9 +4650,12 @@ class H(BaseHTTPRequestHandler):
                     except Exception:
                         pass
                     return self._json(503, {"ok": False, "status": "database_unavailable"})
-                _email_provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
-                _email_configured = email_provider_configured()
-                return self._json(200, {"ok": True, "status": "ok", "database": "postgresql", "owner_configured": bool(owner_hash()), "email_provider": _email_provider, "email_configured": _email_configured, "smtp_configured": bool(os.environ.get("SMTP_HOST")) if _email_provider == "smtp" else False, "time": now_iso()})
+                return self._json(200, {
+                    "ok": True,
+                    "status": "ok",
+                    "database": "postgresql",
+                    "time": now_iso(),
+                })
             # Market proxy - 60s cache, no public CORS proxy
             if path == "/api/market/status" and method == "GET":
                 _keys = list(MARKET_CACHE.keys()); _last = max([MARKET_CACHE[k][0] for k in _keys]) if _keys else None
