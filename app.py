@@ -4873,11 +4873,13 @@ class H(BaseHTTPRequestHandler):
                         _value = _plan.get(_key)
                         if _value is not None: _clean_plan[_key] = str(_value)[:_limit]
                     _editor_plans.append(_clean_plan)
-                _public = {"site": _site, "texts": _texts, "faqItems": _snap.get("faqItems", []) if isinstance(_snap.get("faqItems", []), list) else [],
+                _public = {"site": _site, "texts": _texts,
                            "editorPlans": _editor_plans,
                            "editorPayouts": _historical_receipts,
                            "verifiedPayouts": _public_verified_payouts,
                            "depositWallets": _wallets, "wallets": _wallets, "savedAt": _snap.get("savedAt")}
+                if isinstance(_snap.get("faqItems"), list):
+                    _public["faqItems"] = _snap["faqItems"]
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
             if path == "/api/editor/current" and method == "GET":
