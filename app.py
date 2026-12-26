@@ -41,6 +41,7 @@ from fystack_webhooks import (
 )
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
+import html
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -1105,6 +1106,72 @@ def add_ledger(email, typ, amount, note="", tx_hash="", created_by="system", db=
         db.commit(); db.close()
     return lid
 
+# --- Branded account-verification email ---
+def _verification_email_content(name, link):
+    greeting_name = str(name or "there").strip() or "there"
+    safe_name = html.escape(greeting_name, quote=True)
+    safe_link = html.escape(str(link), quote=True)
+    # Keep the established subject so existing mail filters and delivery checks continue to work.
+    subject = "Verify your Cape Oreo account"
+    text_body = (
+        f"Hello {greeting_name},\n\n"
+        "Welcome to Cape Oreo Investing.\n\n"
+        "Thank you for creating an account. To complete your registration and activate your account, "
+        "please verify your email address using the button below.\n\n"
+        f"Verify my email address: {link}\n\n"
+        "Your verification link expires in 24 hours and can only be used once.\n\n"
+        "If you did not create this account, you can safely ignore this email.\n\n"
+        "Cape Oreo Investing\n"
+        "Clear information. Informed decisions."
+    )
+    html_body = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Verify your Cape Oreo Investing email address</title>
+</head>
+<body style="margin:0;padding:28px 12px;background:#f5f6fa;color:#171717;font-family:Arial,Helvetica,sans-serif;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
+<tr><td align="center">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background:#ffffff;border:1px solid #e5e7eb;border-radius:18px;border-collapse:separate;">
+<tr><td align="center" style="padding:30px 28px 22px;">
+<div style="font-size:30px;line-height:1.15;font-weight:700;letter-spacing:1px;color:#171717;">CAPE OREO</div>
+<div style="padding-top:8px;font-size:18px;line-height:1.3;font-weight:500;letter-spacing:1.5px;color:#666666;">INVESTING</div>
+</td></tr>
+<tr><td style="padding:0 28px;"><div style="height:1px;background:#e9e9e9;line-height:1px;font-size:1px;">&nbsp;</div></td></tr>
+<tr><td style="padding:28px 28px 10px;">
+<h1 style="margin:0 0 20px;font-size:28px;line-height:1.25;font-weight:700;color:#111111;">Verify your email address</h1>
+<p style="margin:0 0 18px;font-size:18px;line-height:1.55;color:#202020;">Hello {safe_name},</p>
+<p style="margin:0 0 18px;font-size:18px;line-height:1.55;color:#202020;">Welcome to Cape Oreo Investing.</p>
+<p style="margin:0 0 24px;font-size:17px;line-height:1.6;color:#202020;">Thank you for creating an account. To complete your registration and activate your account, please verify your email address using the button below.</p>
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
+<tr><td align="center" bgcolor="#e9eefc" style="border-radius:14px;padding:18px 16px;">
+<a href="{safe_link}" style="display:block;color:#111111;text-decoration:none;font-size:19px;line-height:1.35;font-weight:700;">Verify my email address</a>
+</td></tr>
+</table>
+<p style="margin:22px 0 22px;text-align:center;font-size:15px;line-height:1.5;color:#666666;">Your verification link expires in 24 hours and can only be used once.</p>
+<p style="margin:0 0 28px;font-size:17px;line-height:1.6;color:#202020;">If you did not create this account, you can safely ignore this email.</p>
+</td></tr>
+<tr><td style="padding:0 28px;"><div style="height:1px;background:#e9e9e9;line-height:1px;font-size:1px;">&nbsp;</div></td></tr>
+<tr><td align="center" style="padding:22px 28px 28px;">
+<p style="margin:0 0 12px;font-size:16px;line-height:1.5;color:#666666;">Cape Oreo Investing</p>
+<p style="margin:0;font-size:16px;line-height:1.5;color:#666666;">Clear information. Informed decisions.</p>
+</td></tr>
+</table>
+</td></tr>
+</table>
+</body>
+</html>"""
+    return subject, text_body, html_body
+
+
+def _send_verification_email(to, name, link):
+    subject, text_body, html_body = _verification_email_content(name, link)
+    return send_email(to, subject, text_body, html_body=html_body)
+
+
 # --- Email: Gmail API over HTTPS by default; SMTP is an explicit fallback only. ---
 def _google_oauth_access_token():
     client_id = os.environ.get("GMAIL_CLIENT_ID", "").strip()
@@ -1147,7 +1214,7 @@ def _google_oauth_access_token():
         return None, {"email_sent": False, "provider": "gmail_api", "reason": f"Could not reach Google OAuth over HTTPS: {type(e).__name__}: {str(e)[:250]}"}
 
 
-def _send_via_gmail_api(to, subject, body):
+def _send_via_gmail_api(to, subject, body, html_body=None):
     sender = (os.environ.get("GMAIL_SENDER", "") or os.environ.get("SMTP_USER", "")).strip()
     if not sender:
         return {"email_sent": False, "provider": "gmail_api", "reason": "Set GMAIL_SENDER to the Gmail address that authorized the OAuth client."}
@@ -1162,6 +1229,8 @@ def _send_via_gmail_api(to, subject, body):
         msg["To"] = to
         msg["Subject"] = subject
         msg.set_content(body)
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
         raw_message = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii").rstrip("=")
         payload = json.dumps({"raw": raw_message}).encode("utf-8")
         request = urllib.request.Request(
@@ -1193,10 +1262,10 @@ def _send_via_gmail_api(to, subject, body):
         return {"email_sent": False, "provider": "gmail_api", "reason": f"Gmail API request failed: {type(e).__name__}: {str(e)[:250]}"}
 
 
-def send_email(to, subject, body):
+def send_email(to, subject, body, html_body=None):
     provider = os.environ.get("EMAIL_PROVIDER", "gmail_api").strip().lower()
     if provider == "gmail_api":
-        return _send_via_gmail_api(to, subject, body)
+        return _send_via_gmail_api(to, subject, body, html_body=html_body)
     if provider != "smtp":
         return {"email_sent": False, "provider": provider, "reason": "Unsupported EMAIL_PROVIDER. Use gmail_api or smtp."}
 
@@ -1208,6 +1277,8 @@ def send_email(to, subject, body):
         from_addr = os.environ.get("SMTP_FROM", "") or smtp_user or SUPPORT_EMAIL
         msg = EmailMessage(); msg["From"] = from_addr; msg["To"] = to; msg["Subject"] = subject
         msg.set_content(body)
+        if html_body:
+            msg.add_alternative(html_body, subtype="html")
         port = int(os.environ.get("SMTP_PORT", "587") or "587")
         use_ssl = os.environ.get("SMTP_USE_SSL", "").lower() in ("1", "true", "yes") or port == 465
         use_tls = os.environ.get("SMTP_USE_TLS", "").lower() not in ("0", "false", "no")
@@ -6159,7 +6230,7 @@ class H(BaseHTTPRequestHandler):
         token = secrets.token_urlsafe(32); exp = time.time()+24*3600
         db = get_db(); db.execute("INSERT INTO email_verifications (email,token,expires_at,created_at) VALUES (?,?,?,?)", (email, token_digest(token), exp, now_iso())); db.commit(); db.close()
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
-        em = send_email(email, "Verify your Cape Oreo account", f"Hi {name},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not register, ignore this email.\n\nNo return is promised. Review the written terms and risk disclosure before making a decision.")
+        em = _send_verification_email(email, name, link)
         _log_email_delivery("verification_registration", em)
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
@@ -6237,11 +6308,7 @@ class H(BaseHTTPRequestHandler):
 
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         try:
-            sent = send_email(
-                email,
-                "Verify your Cape Oreo account",
-                f"Hi {row['name'] or 'there'},\n\nVerify your account: {link}\n\nThis link expires in 24 hours. If you did not request this, ignore this email.",
-            )
+            sent = _send_verification_email(email, row["name"], link)
         except Exception:
             sent = {"email_sent": False, "provider": os.environ.get("EMAIL_PROVIDER", "gmail_api"), "reason": "Mail provider request failed."}
 
