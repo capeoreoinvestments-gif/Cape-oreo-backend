@@ -133,7 +133,7 @@ class VisualEditorPlanContractTests(unittest.TestCase):
 
     def test_public_site_settings_preserves_published_plan_description_duration_and_return_note(self):
         app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
-        self.assertIn('for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500))', app_source)
+        self.assertIn('("duration", 80), ("roi", 120), ("description", 500), ("badgeText", 32), ("buttonText", 60)', app_source)
         self.assertIn('_clean_plan[_key] = str(_value)[:_limit]', app_source)
 
     def test_editor_publish_rejects_invalid_plan_set_before_any_database_write(self):
@@ -206,7 +206,10 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
         self.assertIn('("badgeText", 32), ("buttonText", 60)', app_source)
         self.assertIn('_clean_plan["features"]', app_source)
-        self.assertIn('_clean_plan["popular"] = _plan.get("popular") is True', app_source)
+        self.assertIn('"popular" in _plan', app_source)
+        self.assertIn('_clean_plan["name"].casefold() == "premium"', app_source)
+        self.assertIn('validate_plan_return_wording(', app_source)
+        self.assertIn('_clean_plan["roi"] = "No fixed return promised."', app_source)
 
 if __name__ == "__main__":
     unittest.main()
