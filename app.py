@@ -5037,7 +5037,18 @@ class H(BaseHTTPRequestHandler):
                     _features = _plan.get("features")
                     if isinstance(_features, list):
                         _clean_plan["features"] = [str(_item).strip()[:80] for _item in _features if str(_item).strip()][:5]
-                    _clean_plan["popular"] = _plan.get("popular") is True
+                    try:
+                        _clean_plan["roi"] = validate_plan_return_wording(
+                            _clean_plan.get("roi", _plan.get("target_return")), len(_editor_plans) + 1
+                        )
+                    except ValueError:
+                        # Older snapshots may contain a promotional ROI value. Never expose it publicly.
+                        _clean_plan["roi"] = "No fixed return promised."
+                    _clean_plan["popular"] = (
+                        _plan.get("popular") is True
+                        if "popular" in _plan
+                        else _clean_plan["name"].casefold() == "premium"
+                    )
                     _editor_plans.append(_clean_plan)
                 _public = {"site": _site, "texts": _texts,
                            "editorPlans": _editor_plans,
