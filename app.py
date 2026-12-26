@@ -332,12 +332,62 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
+def contains_forbidden_editor_wallet_settings(value):
+    """Block wallet-address material from entering editable website settings."""
+    forbidden_keys = {
+        "wallet", "wallets", "depositwallet", "depositwallets", "depositaddresses",
+        "depositaddress", "cryptodepositaddresses", "cryptodepositaddress", "toaddress",
+        "walletaddress", "walletaddresses", "receivingaddress", "receivingaddresses",
+        "receivingwallet", "receivingwallets", "fystackwallet", "fystackwallets",
+        "fystackaddresses", "fystackdepositaddresses", "qrcode", "addresspreview"
+    }
+    if isinstance(value, list):
+        return any(contains_forbidden_editor_wallet_settings(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    for key, child in value.items():
+        normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+        if normalized in forbidden_keys:
+            if normalized in {"wallets", "depositwallets"} and child == []:
+                continue  # tolerate the empty legacy placeholders only
+            return True
+        if contains_forbidden_editor_wallet_settings(child):
+            return True
+    return False
+
+
+def validate_plan_return_wording(value, index):
+    """Accept only a clear non-promissory return disclosure, never an ROI claim."""
+    wording = str(value or "").strip()
+    if not wording:
+        wording = "No fixed return promised."
+    if len(wording) > 120:
+        raise ValueError(f"Plan {index} return/risk wording must be 120 characters or fewer.")
+    if re.search(r"\d+(?:\.\d+)?\s*%|\broi\b|\b(?:profit|earnings?|income)\b", wording, re.IGNORECASE):
+        raise ValueError(f"Plan {index} return/risk wording must not promise or quantify returns.")
+    safe_disclosure = re.search(
+        r"\b(?:no|not|never|without)\b[^.]{0,80}\breturns?\b"
+        r"|\breturns?\b[^.]{0,80}\b(?:not|never)\b[^.]{0,50}\b(?:promised|guaranteed|assured|fixed)\b",
+        wording,
+        re.IGNORECASE,
+    )
+    if not safe_disclosure:
+        raise ValueError(f"Plan {index} wording must clearly state that returns are not promised or guaranteed.")
+    return wording
+
+
 def validate_editor_plans(plans):
-    """Validate the complete owner-supplied plan set before replacing stored rows."""
+    """Validate the complete plan-card copy before replacing stored rows."""
     if not isinstance(plans, list) or not plans:
         raise ValueError("At least one valid plan is required; existing plans were not changed.")
     normalized = []
     seen_names = set()
+    default_features = {
+        "starter": ["Market information", "Account tools", "Risk disclosures"],
+        "growth": ["Market information", "Account-ledger view", "Risk disclosures"],
+        "premium": ["Market information", "Account-ledger view", "Risk disclosures"],
+        "elite": ["Market information", "Account-ledger view", "Risk disclosures"],
+    }
     for index, plan in enumerate(plans, start=1):
         if not isinstance(plan, dict):
             raise ValueError(f"Plan {index} must be an object.")
@@ -363,13 +413,40 @@ def validate_editor_plans(plans):
                 raise ValueError(f"Plan {index} has an invalid upper reference value.")
             if not math.isfinite(maximum) or maximum <= minimum:
                 raise ValueError(f"Plan {index} upper reference value must be greater than its lower value.")
+
+        description = str(plan.get("description", "") or "No fixed return promised.")[:500]
+        features_raw = plan.get("features")
+        if features_raw is None:
+            features_raw = default_features.get(name_key, ["Market information", "Account-ledger view", "Risk disclosures"])
+        if not isinstance(features_raw, list):
+            raise ValueError(f"Plan {index} features must be a list of text lines.")
+        features = [str(item).strip()[:80] for item in features_raw if str(item).strip()]
+        if not 1 <= len(features) <= 5:
+            raise ValueError(f"Plan {index} must have between 1 and 5 feature lines.")
+        if "popular" in plan and not isinstance(plan.get("popular"), bool):
+            raise ValueError(f"Plan {index} popular badge setting must be true or false.")
+        popular = plan.get("popular", name_key == "premium")
+        badge_text = str(plan.get("badgeText", "MOST POPULAR") or "MOST POPULAR").strip()
+        button_text = str(plan.get("buttonText", "Choose {plan} tier →") or "Choose {plan} tier →").strip()
+        if len(badge_text) > 32:
+            raise ValueError(f"Plan {index} badge text must be 32 characters or fewer.")
+        if not button_text or len(button_text) > 60:
+            raise ValueError(f"Plan {index} button text must be 1–60 characters.")
+        roi = validate_plan_return_wording(plan.get("roi", plan.get("target_return")), index)
+
         normalized.append({
             "name": name,
             "min": minimum,
             "max": maximum,
             "min_deposit": minimum,
-            "target_return": str(plan.get("roi", plan.get("target_return", "No fixed return promised")) or "No fixed return promised")[:120],
+            "target_return": roi[:120],
+            "roi": roi[:120],
             "duration": str(plan.get("duration", "") or "")[:80],
+            "description": description,
+            "features": features,
+            "popular": popular,
+            "badgeText": badge_text,
+            "buttonText": button_text,
         })
     return normalized
 
@@ -4954,9 +5031,13 @@ class H(BaseHTTPRequestHandler):
                     try:
                         if _plan.get("max") not in (None, ""): _clean_plan["max"] = max(0, float(_plan.get("max")))
                     except Exception: pass
-                    for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500)):
+                    for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500), ("badgeText", 32), ("buttonText", 60)):
                         _value = _plan.get(_key)
                         if _value is not None: _clean_plan[_key] = str(_value)[:_limit]
+                    _features = _plan.get("features")
+                    if isinstance(_features, list):
+                        _clean_plan["features"] = [str(_item).strip()[:80] for _item in _features if str(_item).strip()][:5]
+                    _clean_plan["popular"] = _plan.get("popular") is True
                     _editor_plans.append(_clean_plan)
                 _public = {"site": _site, "texts": _texts,
                            "editorPlans": _editor_plans,
@@ -5258,6 +5339,8 @@ class H(BaseHTTPRequestHandler):
                 if not _ok: return self._json(401, _err)
                 _snap = body.get("snapshot") or body.get("settings") or {}
                 if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
+                if contains_forbidden_editor_wallet_settings(_snap):
+                    return self._json(400, {"ok": False, "error": "Fystack deposit addresses must remain outside website editor settings."})
                 _validated_editor_plans = None
                 if "editorPlans" in _snap:
                     try:
