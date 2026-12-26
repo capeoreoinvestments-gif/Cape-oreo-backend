@@ -39,6 +39,19 @@ class Request:
     def __init__(self):
         self.path = "/api/site/settings"
         self.headers = {}
+        self.body = {}
+
+    def _body(self):
+        return self.body
+
+    def _require_owner(self, body):
+        return True, None
+
+    def _audit(self, *args, **kwargs):
+        return None
+
+    def _ip(self):
+        return "127.0.0.1"
 
     def _json(self, status, payload):
         return status, payload
