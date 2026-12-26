@@ -4689,6 +4689,54 @@ class H(BaseHTTPRequestHandler):
                     clean.pop("note", None)
                     clean.pop("ownerHash", None)
                     public_receipts.append(clean)
+
+                # Include the additional receipt cards supplied for this release.
+                # They remain historical references and are never counted as owner-verified payouts.
+                _known_receipt_hashes = {
+                    str(x.get("tx_hash") or x.get("hash") or "").strip().lower()
+                    for x in public_items + public_receipts
+                    if x.get("tx_hash") or x.get("hash")
+                }
+                _receipt_file = os.path.join(os.path.dirname(__file__), "payout-receipts.json")
+                try:
+                    with open(_receipt_file, "r", encoding="utf-8") as _receipt_handle:
+                        _receipt_source = json.load(_receipt_handle)
+                    _receipt_currency = str(_receipt_source.get("currency") or "USDT").upper()[:12]
+                    _receipt_records = _receipt_source.get("records", [])
+                    _next_receipt_number = max(
+                        [int(x.get("receipt_number") or 0) for x in public_receipts] or [0]
+                    )
+                    for _receipt_offset, _receipt_row in enumerate(_receipt_records, 1):
+                        if not isinstance(_receipt_row, list) or len(_receipt_row) != 2:
+                            continue
+                        try:
+                            _receipt_amount = float(_receipt_row[0])
+                        except (TypeError, ValueError):
+                            continue
+                        _receipt_hash = str(_receipt_row[1] or "").strip().lower()
+                        if (
+                            _receipt_amount <= 0
+                            or not re.fullmatch(r"[0-9a-f]{64}", _receipt_hash)
+                            or _receipt_hash in _known_receipt_hashes
+                        ):
+                            continue
+                        _next_receipt_number += 1
+                        public_receipts.append({
+                            "amount": _receipt_amount,
+                            "currency": _receipt_currency,
+                            "tx_hash": _receipt_hash,
+                            "hash": _receipt_hash,
+                            "url": f"https://tronscan.org/transaction/{_receipt_hash}/overview",
+                            "status": "Historical receipt — not owner verified",
+                            "record_type": "historical_receipt",
+                            "receipt_number": _next_receipt_number,
+                            "verified_by_owner": False,
+                            "published": True
+                        })
+                        _known_receipt_hashes.add(_receipt_hash)
+                except (OSError, ValueError, TypeError):
+                    pass
+
                 total = sum(float(x.get("amount", 0) or 0) for x in public_items)
                 receipt_total = sum(float(x.get("amount", 0) or 0) for x in public_receipts)
                 return self._json(200, {"ok": True, "total": total, "total_paid": total, "count": len(public_items), "payout_count": len(public_items), "payouts": public_items, "historical_receipts": public_receipts, "historical_receipt_total": receipt_total, "historical_receipt_count": len(public_receipts), "methodology": "Verified payouts and historical receipt references are reported separately. Historical receipts are not owner-verified; explorer links do not independently establish beneficiary or payment purpose."})
