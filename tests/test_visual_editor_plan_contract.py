@@ -133,7 +133,7 @@ class VisualEditorPlanContractTests(unittest.TestCase):
 
     def test_public_site_settings_preserves_published_plan_description_duration_and_return_note(self):
         app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
-        self.assertIn('for _key, _limit in (("duration", 80), ("roi", 120), ("description", 500))', app_source)
+        self.assertIn('("duration", 80), ("roi", 120), ("description", 500), ("badgeText", 32), ("buttonText", 60)', app_source)
         self.assertIn('_clean_plan[_key] = str(_value)[:_limit]', app_source)
 
     def test_editor_publish_rejects_invalid_plan_set_before_any_database_write(self):
@@ -145,6 +145,71 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertEqual(result[0], 400)
         self.assertIn("upper reference", result[1]["error"].lower())
 
+
+    def test_plan_validator_preserves_all_published_card_copy(self):
+        result = backend.validate_editor_plans([{
+            "name": "Growth", "min": 5000, "max": 19999, "duration": "90 days",
+            "roi": "No fixed return promised.",
+            "description": "Market context and account records.",
+            "features": ["Market information", "Account-ledger view", "Risk disclosures"],
+            "popular": True, "badgeText": "MOST POPULAR",
+            "buttonText": "Choose {plan} tier →",
+        }])[0]
+        self.assertEqual(result["description"], "Market context and account records.")
+        self.assertEqual(result["features"], ["Market information", "Account-ledger view", "Risk disclosures"])
+        self.assertTrue(result["popular"])
+        self.assertEqual(result["badgeText"], "MOST POPULAR")
+        self.assertEqual(result["buttonText"], "Choose {plan} tier →")
+        self.assertEqual(result["roi"], "No fixed return promised.")
+        self.assertEqual(result["target_return"], "No fixed return promised.")
+
+    def test_plan_validator_rejects_promised_or_quantified_returns(self):
+        for wording in ("up to 120% roi", "Guaranteed 20% return", "Earn 10% profit"):
+            with self.subTest(wording=wording):
+                with self.assertRaises(ValueError):
+                    backend.validate_editor_plans([{
+                        "name": "Starter", "min": 1000, "max": 4999, "roi": wording
+                    }])
+
+    def test_plan_validator_accepts_clear_non_promissory_return_disclosures(self):
+        for wording in ("No fixed return promised.", "Returns are not guaranteed.", "No investment return is promised."):
+            with self.subTest(wording=wording):
+                result = backend.validate_editor_plans([{
+                    "name": "Starter", "min": 1000, "max": 4999, "roi": wording
+                }])
+                self.assertEqual(result[0]["roi"], wording)
+
+    def test_editor_publish_rejects_wallet_address_settings_before_database_access(self):
+        request = Request("/api/editor/publish", {"snapshot": {
+            "editorPlans": [{"name": "Starter", "min": 1000, "max": 4999}],
+            "depositWallets": [{"symbol": "BTC", "address": "bc1example"}],
+        }})
+        with patch.object(backend, "get_db", side_effect=AssertionError("database must not be touched")):
+            result = backend.H._route(request, "POST")
+        self.assertEqual(result[0], 400)
+        self.assertIn("Fystack", result[1]["error"])
+
+    def test_editor_publish_allows_empty_legacy_wallet_placeholders(self):
+        self.assertFalse(backend.contains_forbidden_editor_wallet_settings({
+            "wallets": [], "depositWallets": [], "editorPlans": []
+        }))
+
+    def test_editor_publish_still_requires_owner_authentication(self):
+        request = Request("/api/editor/publish", {"snapshot": {
+            "editorPlans": [{"name": "Starter", "min": 1000, "max": 4999}]
+        }}, owner=False)
+        with patch.object(backend, "get_db", side_effect=AssertionError("database must not be touched")):
+            result = backend.H._route(request, "POST")
+        self.assertEqual(result[0], 401)
+
+    def test_public_settings_preserves_all_plan_presentation_fields(self):
+        app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
+        self.assertIn('("badgeText", 32), ("buttonText", 60)', app_source)
+        self.assertIn('_clean_plan["features"]', app_source)
+        self.assertIn('"popular" in _plan', app_source)
+        self.assertIn('_clean_plan["name"].casefold() == "premium"', app_source)
+        self.assertIn('validate_plan_return_wording(', app_source)
+        self.assertIn('_clean_plan["roi"] = "No fixed return promised."', app_source)
 
 if __name__ == "__main__":
     unittest.main()
