@@ -20,7 +20,7 @@ class FakeCursor:
 
 class FakeDB:
     def __init__(self, one=None, many=None):
-        self.one = one or {}
+        self.one = one
         self.many = many or []
         self.calls = []
         self.closed = False
@@ -32,7 +32,7 @@ class FakeDB:
             return FakeCursor(row={"referral_code": "CAPE-REFERRER123456"})
         if "SELECT name,created_at,status,email_verified FROM users" in sql:
             return FakeCursor(rows=self.many)
-        if "SELECT email,referral_code FROM users" in sql:
+        if "SELECT email,referral_code FROM users" in sql or "SELECT email FROM users WHERE UPPER(BTRIM(referral_code))" in sql:
             return FakeCursor(row=self.one)
         return FakeCursor()
 
