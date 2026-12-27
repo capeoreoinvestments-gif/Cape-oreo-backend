@@ -255,7 +255,7 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertIn('_clean_plan["features"]', app_source)
         self.assertIn('"popular" in _plan', app_source)
         self.assertIn('_clean_plan["name"].casefold() == "premium"', app_source)
-        self.assertIn('str(_clean_plan.get("roi"', app_source)
+        self.assertIn('_clean_plan["roi"] = str(', app_source)
         self.assertNotIn('validate_plan_return_wording(', app_source)
         self.assertIn('setdefault("homePayoutsSubtitle"', app_source)
         self.assertIn('_snap["editorPlans"] = [', app_source)
