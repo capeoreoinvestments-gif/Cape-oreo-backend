@@ -5027,11 +5027,10 @@ class H(BaseHTTPRequestHandler):
                     _features = _plan.get("features")
                     if isinstance(_features, list):
                         _clean_plan["features"] = [str(_item).strip()[:80] for _item in _features if str(_item).strip()][:5]
-                    try:
-                        _clean_plan["roi"] = str(
-                            _clean_plan.get("roi", _plan.get("target_return", "No fixed return promised."))
-                            or "No fixed return promised."
-                        )[:120]
+                    _clean_plan["roi"] = str(
+                        _clean_plan.get("roi", _plan.get("target_return", "No fixed return promised."))
+                        or "No fixed return promised."
+                    )[:120]
                     _clean_plan["popular"] = (
                         _plan.get("popular") is True
                         if "popular" in _plan
