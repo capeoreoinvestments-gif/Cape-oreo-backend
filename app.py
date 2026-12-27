@@ -6027,8 +6027,6 @@ class H(BaseHTTPRequestHandler):
             message = str(e)
             return self._json(413 if "too large" in message.lower() else 400, {"error": message})
         except Exception as e:
-            if getattr(self, "_debug_route_errors", False):
-                self._debug_route_error = type(e).__name__ + ": " + str(e)[:240]
             return self._json(500, {"error": "Internal server error"})
 
     def _put_collection(self, coll, value, cid=None):
