@@ -84,6 +84,24 @@ class PublicFaqSettingsTests(unittest.TestCase):
         snapshot = self.fetch_snapshot({"faqItems": items})
         self.assertEqual(snapshot["faqItems"], items)
 
+    def test_owner_edited_payout_copy_is_returned_without_backend_override(self):
+        edited = {
+            "homeTrust1Label": "Custom label",
+            "homeTrust1Value": "Custom value",
+            "homePayoutsTitle": "My payout heading",
+            "homePayoutsSubtitle": "My exact edited payout explanation.",
+        }
+        snapshot = self.fetch_snapshot({"texts": edited})
+        for key, value in edited.items():
+            self.assertEqual(snapshot["texts"][key], value)
+
+    def test_historical_payout_copy_defaults_only_when_not_saved(self):
+        snapshot = self.fetch_snapshot({"texts": {}})
+        self.assertEqual(snapshot["texts"]["homeTrust1Label"], "Payout Receipts")
+        self.assertEqual(snapshot["texts"]["homeTrust1Value"], "Historical only")
+        self.assertEqual(snapshot["texts"]["homePayoutsTitle"], "Historical Payout Receipts")
+        self.assertIn("Historical receipts are published as reference records only", snapshot["texts"]["homePayoutsSubtitle"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -356,26 +356,6 @@ def contains_forbidden_editor_wallet_settings(value):
     return False
 
 
-def validate_plan_return_wording(value, index):
-    """Accept only a clear non-promissory return disclosure, never an ROI claim."""
-    wording = str(value or "").strip()
-    if not wording:
-        wording = "No fixed return promised."
-    if len(wording) > 120:
-        raise ValueError(f"Plan {index} return/risk wording must be 120 characters or fewer.")
-    if re.search(r"\d+(?:\.\d+)?\s*%|\broi\b|\b(?:profit|earnings?|income)\b", wording, re.IGNORECASE):
-        raise ValueError(f"Plan {index} return/risk wording must not promise or quantify returns.")
-    safe_disclosure = re.search(
-        r"\b(?:no|not|never|without)\b[^.]{0,80}\breturns?\b"
-        r"|\breturns?\b[^.]{0,80}\b(?:not|never)\b[^.]{0,50}\b(?:promised|guaranteed|assured|fixed)\b",
-        wording,
-        re.IGNORECASE,
-    )
-    if not safe_disclosure:
-        raise ValueError(f"Plan {index} wording must clearly state that returns are not promised or guaranteed.")
-    return wording
-
-
 def validate_editor_plans(plans):
     """Validate the complete plan-card copy before replacing stored rows."""
     if not isinstance(plans, list) or not plans:
@@ -414,15 +394,19 @@ def validate_editor_plans(plans):
             if not math.isfinite(maximum) or maximum <= minimum:
                 raise ValueError(f"Plan {index} upper reference value must be greater than its lower value.")
 
-        description = str(plan.get("description", "") or "No fixed return promised.")[:500]
+        description = str(plan.get("description", "") or "No fixed return promised.")
+        if len(description) > 500:
+            raise ValueError(f"Plan {index} description must be 500 characters or fewer.")
         features_raw = plan.get("features")
         if features_raw is None:
             features_raw = default_features.get(name_key, ["Market information", "Account-ledger view", "Risk disclosures"])
         if not isinstance(features_raw, list):
             raise ValueError(f"Plan {index} features must be a list of text lines.")
-        features = [str(item).strip()[:80] for item in features_raw if str(item).strip()]
+        features = [str(item).strip() for item in features_raw if str(item).strip()]
         if not 1 <= len(features) <= 5:
             raise ValueError(f"Plan {index} must have between 1 and 5 feature lines.")
+        if any(len(feature) > 80 for feature in features):
+            raise ValueError(f"Plan {index} feature lines must be 80 characters or fewer.")
         if "popular" in plan and not isinstance(plan.get("popular"), bool):
             raise ValueError(f"Plan {index} popular badge setting must be true or false.")
         popular = plan.get("popular", name_key == "premium")
@@ -432,16 +416,21 @@ def validate_editor_plans(plans):
             raise ValueError(f"Plan {index} badge text must be 32 characters or fewer.")
         if not button_text or len(button_text) > 60:
             raise ValueError(f"Plan {index} button text must be 1–60 characters.")
-        roi = validate_plan_return_wording(plan.get("roi", plan.get("target_return")), index)
+        roi = str(plan.get("roi", plan.get("target_return", "")) or "No fixed return promised.").strip()
+        if len(roi) > 120:
+            raise ValueError(f"Plan {index} return/risk wording must be 120 characters or fewer.")
+        duration = str(plan.get("duration", "") or "").strip()
+        if len(duration) > 80:
+            raise ValueError(f"Plan {index} duration must be 80 characters or fewer.")
 
         normalized.append({
             "name": name,
             "min": minimum,
             "max": maximum,
             "min_deposit": minimum,
-            "target_return": roi[:120],
-            "roi": roi[:120],
-            "duration": str(plan.get("duration", "") or "")[:80],
+            "target_return": roi,
+            "roi": roi,
+            "duration": duration,
             "description": description,
             "features": features,
             "popular": popular,
@@ -4991,13 +4980,14 @@ class H(BaseHTTPRequestHandler):
                     except Exception: _snap = {}
                 _site = self._strip_secrets(_snap.get("site", {}) if isinstance(_snap.get("site", {}), dict) else {})
                 _texts = self._strip_secrets(_snap.get("texts", {}) if isinstance(_snap.get("texts", {}), dict) else {})
-                # Enforce accurate public wording: historical receipts are references, not verified payouts.
-                _texts.update({
-                    "homeTrust1Label": "Payout Receipts",
-                    "homeTrust1Value": "Historical only",
-                    "homePayoutsTitle": "Historical Payout Receipts",
-                    "homePayoutsSubtitle": "Historical receipts are published as reference records only, not as owner-verified payouts. Explorer links do not independently establish the beneficiary or payment purpose."
-                })
+                # Keep safe defaults for older snapshots, but preserve owner-edited wording.
+                _texts.setdefault("homeTrust1Label", "Payout Receipts")
+                _texts.setdefault("homeTrust1Value", "Historical only")
+                _texts.setdefault("homePayoutsTitle", "Historical Payout Receipts")
+                _texts.setdefault(
+                    "homePayoutsSubtitle",
+                    "Historical receipts are published as reference records only, not as owner-verified payouts. Explorer links do not independently establish the beneficiary or payment purpose."
+                )
                 _wallets = _snap.get("depositWallets", _snap.get("wallets", []))
                 _wallets = [w for w in (_wallets if isinstance(_wallets, list) else []) if isinstance(w, dict) and w.get("enabled", True)] if ENABLE_DEPOSITS else []
                 _verified_payouts = [p for p in (_snap.get("editorPayouts", []) if isinstance(_snap.get("editorPayouts", []), list) else []) if isinstance(p, dict) and p.get("verified_by_owner") is True]
@@ -5037,13 +5027,10 @@ class H(BaseHTTPRequestHandler):
                     _features = _plan.get("features")
                     if isinstance(_features, list):
                         _clean_plan["features"] = [str(_item).strip()[:80] for _item in _features if str(_item).strip()][:5]
-                    try:
-                        _clean_plan["roi"] = validate_plan_return_wording(
-                            _clean_plan.get("roi", _plan.get("target_return")), len(_editor_plans) + 1
-                        )
-                    except ValueError:
-                        # Older snapshots may contain a promotional ROI value. Never expose it publicly.
-                        _clean_plan["roi"] = "No fixed return promised."
+                    _clean_plan["roi"] = str(
+                        _clean_plan.get("roi", _plan.get("target_return", "No fixed return promised."))
+                        or "No fixed return promised."
+                    )[:120]
                     _clean_plan["popular"] = (
                         _plan.get("popular") is True
                         if "popular" in _plan
@@ -5358,6 +5345,24 @@ class H(BaseHTTPRequestHandler):
                         _validated_editor_plans = validate_editor_plans(_snap.get("editorPlans"))
                     except ValueError as _plan_error:
                         return self._json(400, {"ok": False, "error": str(_plan_error)})
+                    # Persist the same normalized plan fields that the public settings
+                    # endpoint returns, so editor read-back compares like-for-like.
+                    _snap = dict(_snap)
+                    _snap["editorPlans"] = [
+                        {
+                            "name": plan["name"],
+                            "min": plan["min"],
+                            **({"max": plan["max"]} if plan["max"] is not None else {}),
+                            "duration": plan["duration"],
+                            "roi": plan["roi"],
+                            "description": plan["description"],
+                            "features": plan["features"],
+                            "popular": plan["popular"],
+                            "badgeText": plan["badgeText"],
+                            "buttonText": plan["buttonText"],
+                        }
+                        for plan in _validated_editor_plans
+                    ]
                 try:
                     _db2 = get_db()
                     _ex = _db2.execute("SELECT id,data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone()
