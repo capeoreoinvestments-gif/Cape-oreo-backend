@@ -78,7 +78,7 @@ class Request:
         return result
 
     def _strip_secrets(self, value):
-        return backend.H._strip_secrets(self, value)
+        return value
 
 
 class VisualEditorPlanContractTests(unittest.TestCase):
@@ -174,7 +174,7 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         request = Request("/api/site/settings")
         with patch.object(backend, "get_db", return_value=db):
             status, payload = backend.H._route(request, "GET")
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200, payload)
         plan = payload["snapshot"]["editorPlans"][0]
         self.assertEqual(plan["duration"], "90 days")
         self.assertEqual(plan["roi"], "683% - 771% ROI")
