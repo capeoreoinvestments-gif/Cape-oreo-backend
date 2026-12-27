@@ -20,8 +20,9 @@ class Cursor:
 
 
 class FakeDB:
-    def __init__(self, rows=None):
+    def __init__(self, rows=None, snapshot=None):
         self.rows = rows or []
+        self.snapshot = snapshot
         self.calls = []
         self.committed = False
         self.rolled_back = False
@@ -34,6 +35,11 @@ class FakeDB:
             return Cursor(rows=self.rows)
         if normalized.startswith("select count(*) c from plans"):
             return Cursor(row={"c": 2})
+        if "from collections where collection='cape-oreo-editor-settings'" in normalized:
+            row = {"data": json.dumps({"value": self.snapshot})} if self.snapshot is not None else None
+            return Cursor(row=row)
+        if "from collections where collection='cape-oreo-payouts'" in normalized:
+            return Cursor(rows=[])
         return Cursor()
 
     def commit(self):
@@ -70,6 +76,9 @@ class Request:
         result = (status, payload)
         self.responses.append(result)
         return result
+
+    def _strip_secrets(self, value):
+        return backend.H._strip_secrets(self, value)
 
 
 class VisualEditorPlanContractTests(unittest.TestCase):
@@ -131,10 +140,50 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertEqual(inserts[0][1][2], 500.0)
         self.assertTrue(db.closed)
 
-    def test_public_site_settings_preserves_published_plan_description_duration_and_return_note(self):
-        app_source = (Path(__file__).resolve().parents[1] / "app.py").read_text(encoding="utf-8")
-        self.assertIn('("duration", 80), ("roi", 120), ("description", 500), ("badgeText", 32), ("buttonText", 60)', app_source)
-        self.assertIn('_clean_plan[_key] = str(_value)[:_limit]', app_source)
+    def test_plan_text_limits_are_validated_instead_of_silently_truncated(self):
+        base = {
+            "name": "Growth", "min": 5000, "max": 19999,
+            "duration": "90 days", "roi": "683% - 771% ROI",
+            "description": "Custom plan description",
+            "features": ["Market information"],
+        }
+        for key, value in (
+            ("duration", "x" * 81),
+            ("roi", "x" * 121),
+            ("description", "x" * 501),
+            ("features", ["x" * 81]),
+        ):
+            with self.subTest(key=key):
+                invalid = dict(base)
+                invalid[key] = value
+                with self.assertRaises(ValueError):
+                    backend.validate_editor_plans([invalid])
+
+    def test_public_site_settings_preserves_published_plan_copy_and_duration(self):
+        snapshot = {
+            "editorPlans": [{
+                "name": "Growth", "min": 5000, "max": 19999,
+                "duration": "90 days", "roi": "683% - 771% ROI",
+                "description": "Owner-edited card description",
+                "features": ["Market information", "Weekly performance summary"],
+                "popular": True, "badgeText": "MOST POPULAR",
+                "buttonText": "Choose {plan} tier →",
+            }]
+        }
+        db = FakeDB(snapshot=snapshot)
+        request = Request("/api/site/settings")
+        with patch.object(backend, "get_db", return_value=db):
+            status, payload = backend.H._route(request, "GET")
+        self.assertEqual(status, 200)
+        plan = payload["snapshot"]["editorPlans"][0]
+        self.assertEqual(plan["duration"], "90 days")
+        self.assertEqual(plan["roi"], "683% - 771% ROI")
+        self.assertEqual(plan["description"], "Owner-edited card description")
+        self.assertEqual(plan["features"], ["Market information", "Weekly performance summary"])
+        self.assertTrue(plan["popular"])
+        self.assertEqual(plan["badgeText"], "MOST POPULAR")
+        self.assertEqual(plan["buttonText"], "Choose {plan} tier →")
+        self.assertTrue(db.closed)
 
     def test_editor_publish_rejects_invalid_plan_set_before_any_database_write(self):
         request = Request("/api/editor/publish", {"settings": {
@@ -163,21 +212,19 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertEqual(result["roi"], "No fixed return promised.")
         self.assertEqual(result["target_return"], "No fixed return promised.")
 
-    def test_plan_validator_rejects_promised_or_quantified_returns(self):
-        for wording in ("up to 120% roi", "Guaranteed 20% return", "Earn 10% profit"):
-            with self.subTest(wording=wording):
-                with self.assertRaises(ValueError):
-                    backend.validate_editor_plans([{
-                        "name": "Starter", "min": 1000, "max": 4999, "roi": wording
-                    }])
-
-    def test_plan_validator_accepts_clear_non_promissory_return_disclosures(self):
-        for wording in ("No fixed return promised.", "Returns are not guaranteed.", "No investment return is promised."):
+    def test_plan_validator_preserves_owner_entered_return_and_risk_wording(self):
+        for wording in (
+            "No fixed return promised.",
+            "Returns are not guaranteed.",
+            "683% - 771% ROI",
+            "Returns may vary based on market conditions.",
+        ):
             with self.subTest(wording=wording):
                 result = backend.validate_editor_plans([{
                     "name": "Starter", "min": 1000, "max": 4999, "roi": wording
                 }])
                 self.assertEqual(result[0]["roi"], wording)
+                self.assertEqual(result[0]["target_return"], wording)
 
     def test_editor_publish_rejects_wallet_address_settings_before_database_access(self):
         request = Request("/api/editor/publish", {"snapshot": {
@@ -208,8 +255,10 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         self.assertIn('_clean_plan["features"]', app_source)
         self.assertIn('"popular" in _plan', app_source)
         self.assertIn('_clean_plan["name"].casefold() == "premium"', app_source)
-        self.assertIn('validate_plan_return_wording(', app_source)
-        self.assertIn('_clean_plan["roi"] = "No fixed return promised."', app_source)
+        self.assertIn('str(_clean_plan.get("roi"', app_source)
+        self.assertNotIn('validate_plan_return_wording(', app_source)
+        self.assertIn('setdefault("homePayoutsSubtitle"', app_source)
+        self.assertIn('_snap["editorPlans"] = [', app_source)
 
 if __name__ == "__main__":
     unittest.main()
