@@ -172,9 +172,10 @@ class VisualEditorPlanContractTests(unittest.TestCase):
         }
         db = FakeDB(snapshot=snapshot)
         request = Request("/api/site/settings")
+        request._debug_route_errors = True
         with patch.object(backend, "get_db", return_value=db):
             status, payload = backend.H._route(request, "GET")
-        self.assertEqual(status, 200, payload)
+        self.assertEqual(status, 200, getattr(request, "_debug_route_error", payload))
         plan = payload["snapshot"]["editorPlans"][0]
         self.assertEqual(plan["duration"], "90 days")
         self.assertEqual(plan["roi"], "683% - 771% ROI")
