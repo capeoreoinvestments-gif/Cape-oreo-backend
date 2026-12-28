@@ -78,17 +78,29 @@ class OwnerSessionTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertIsNone(error)
 
+    def test_owner_cookie_does_not_grant_editor_access(self):
+        token = backend.make_owner_token("owner")
+        class Request:
+            headers = {}
+            _cookie_value = backend.H._cookie_value
+            _require_editor_session = backend.H._require_editor_session
+            def _cookie_value(self, name):
+                return token if name == backend.OWNER_COOKIE_NAME else ""
+        editor_ok, error = backend.H._require_editor_session(Request(), {})
+        self.assertFalse(editor_ok)
+        self.assertIn("editor session required", error["error"].lower())
+
     def test_editor_cookie_does_not_grant_owner_access(self):
         token = backend.make_owner_token("editor")
         class Request:
             headers = {}
             _cookie_value = backend.H._cookie_value
             _require_owner = backend.H._require_owner
-            _require_editor_or_owner = backend.H._require_editor_or_owner
+            _require_editor_session = backend.H._require_editor_session
             def _cookie_value(self, name):
                 return token if name == backend.EDITOR_COOKIE_NAME else ""
         owner_ok, _ = backend.H._require_owner(Request(), {})
-        editor_ok, _ = backend.H._require_editor_or_owner(Request(), {})
+        editor_ok, _ = backend.H._require_editor_session(Request(), {})
         self.assertFalse(owner_ok)
         self.assertTrue(editor_ok)
 

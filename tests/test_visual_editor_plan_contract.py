@@ -58,6 +58,7 @@ class Request:
         self.path = path
         self.body = body or {}
         self.owner = owner
+        self.editor = owner
         self.headers = {}
         self.responses = []
 
@@ -70,8 +71,8 @@ class Request:
     def _cookie_value(self, name):
         return ""
 
-    def _require_editor_or_owner(self, body):
-        return self.owner, None if self.owner else {"error": "Editor session required"}
+    def _require_editor_session(self, body):
+        return self.editor, None if self.editor else {"error": "Editor session required"}
 
     def _audit(self, *args, **kwargs):
         return None

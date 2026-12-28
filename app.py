@@ -2029,14 +2029,15 @@ class H(BaseHTTPRequestHandler):
             return (False, {"error": "Owner session expired or invalid. Unlock the owner portal again."})
         return (True, None)
 
-    def _require_editor_or_owner(self, body):
-        owner_ok, owner_error = self._require_owner(body)
-        if owner_ok:
-            return (True, None)
+    def _require_editor_session(self, body):
+        # The Visual Editor has a separate privilege boundary. An Owner Portal
+        # cookie must never silently unlock the editor; the editor cookie is
+        # issued only after an explicit passcode + TOTP verification with
+        # scope="editor".
         editor_token = str(self._cookie_value(EDITOR_COOKIE_NAME) or "").strip()
         if editor_token and verify_owner_token(editor_token, "editor"):
             return (True, None)
-        return (False, {"error": "Editor session expired or invalid. Unlock the Visual Editor again."})
+        return (False, {"error": "Editor session required. Unlock the Visual Editor with owner passcode and authenticator."})
     def _audit(self, actor, action, target, detail, ip=""):
         try:
             db = get_db(); db.execute("INSERT INTO audit_log (id,actor,action,target,detail,ip,created_at) VALUES (?,?,?,?,?,?,?)", ("aud-" + secrets.token_hex(8), str(actor or ""), str(action or ""), str(target or ""), str(detail or "")[:2000], str(ip or ""), now_iso())); db.commit(); db.close()
@@ -5293,7 +5294,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
             if path == "/api/editor/current" and method == "GET":
-                _ok, _err = self._require_editor_or_owner(body)
+                _ok, _err = self._require_editor_session(body)
                 if not _ok: return self._json(401, _err)
                 # Private editor snapshot: owner-only. The public app gets a sanitized settings view.
                 db = get_db()
@@ -5508,10 +5509,10 @@ class H(BaseHTTPRequestHandler):
                 ])
 
             if path == "/api/editor/session" and method == "GET":
-                _ok, _err = self._require_editor_or_owner({})
+                _ok, _err = self._require_editor_session({})
                 if not _ok:
                     return self._json(401, _err)
-                _scope = "owner" if self._cookie_value(OWNER_COOKIE_NAME) else "editor"
+                _scope = "editor"
                 return self._json(200, {"ok": True, "expiresIn": OWNER_SESSION_TTL, "scope": _scope})
 
             if path == "/api/owner/session" and method == "GET":
@@ -5725,7 +5726,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "total_paid": _total, "payout_count": len(_with_hash), "investors": int(_users), "rating": None, "reviews": None})
             # Canonical owner-editor publish. Keep the public site settings and editor snapshot in sync.
             if path == "/api/editor/publish" and method == "POST":
-                _ok, _err = self._require_editor_or_owner(body)
+                _ok, _err = self._require_editor_session(body)
                 if not _ok: return self._json(401, _err)
                 _snap = body.get("snapshot") or body.get("settings") or {}
                 if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
@@ -6189,12 +6190,12 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "status": _st})
             # Editor publish is handled by the canonical owner-editor handler above.
             if path == "/api/editor/versions" and method == "GET":
-                _ok, _err = self._require_editor_or_owner(body)
+                _ok, _err = self._require_editor_session(body)
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _rows = db.execute("SELECT version,note,created_at,created_by FROM editor_versions ORDER BY version DESC").fetchall(); db.close()
                 return self._json(200, {"ok": True, "versions": [dict(r) for r in _rows]})
             if path == "/api/editor/rollback" and method == "POST":
-                _ok, _err = self._require_editor_or_owner(body)
+                _ok, _err = self._require_editor_session(body)
                 if not _ok: return self._json(401, _err)
                 _ver = body.get("version")
                 try: _ver = int(_ver)
@@ -6211,7 +6212,7 @@ class H(BaseHTTPRequestHandler):
                 self._audit("owner", "editor_rollback", f"v{_ver}", "Rolled back editor", self._ip())
                 return self._json(200, {"ok": True, "version": _ver, "snapshot": _snap})
             if path == "/api/editor/preview" and method == "GET":
-                _ok, _err = self._require_editor_or_owner(body)
+                _ok, _err = self._require_editor_session(body)
                 if not _ok: return self._json(401, _err)
                 # v12: preview must read the same record the site reads (editor-settings), not the old backend-config copy.
                 db = get_db(); _cfg = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _ver = db.execute("SELECT version,created_at FROM editor_versions ORDER BY version DESC LIMIT 1").fetchone(); db.close()
