@@ -1353,6 +1353,126 @@ def _send_verification_email(to, name, link):
     return send_email(to, subject, text_body, html_body=html_body)
 
 
+WELCOME_EMAIL_TEMPLATES = {
+    "signature-gold": {
+        "name": "Signature Gold",
+        "description": "A premium, dark navy layout with warm gold detailing and a confident editorial feel.",
+        "background": "#07111F",
+        "surface": "#102033",
+        "accent": "#D8B66A",
+        "ink": "#F7F4EC",
+        "muted": "#C8D0D9",
+        "button": "#D8B66A",
+        "button_ink": "#101A29",
+        "border": "#8D7546",
+    },
+    "institutional-blue": {
+        "name": "Institutional Blue",
+        "description": "A crisp white-and-navy design with cool blue accents and a formal institutional tone.",
+        "background": "#EEF3F8",
+        "surface": "#FFFFFF",
+        "accent": "#087EAA",
+        "ink": "#172B43",
+        "muted": "#526579",
+        "button": "#173B61",
+        "button_ink": "#FFFFFF",
+        "border": "#D5E0EA",
+    },
+    "warm-neutral": {
+        "name": "Warm Neutral",
+        "description": "A softer ivory and forest-green treatment with restrained champagne accents.",
+        "background": "#F4F0E8",
+        "surface": "#FFFCF6",
+        "accent": "#A88346",
+        "ink": "#29382F",
+        "muted": "#69756C",
+        "button": "#40584A",
+        "button_ink": "#FFFFFF",
+        "border": "#E5DCCB",
+    },
+}
+
+
+def _welcome_email_content(name, template_id="signature-gold"):
+    """Return the independent post-registration welcome email in the selected style."""
+    if template_id not in WELCOME_EMAIL_TEMPLATES:
+        raise ValueError("Unsupported welcome email style")
+    style = WELCOME_EMAIL_TEMPLATES[template_id]
+    greeting_name = str(name or "there").strip() or "there"
+    safe_name = html.escape(greeting_name, quote=True)
+    safe_home = html.escape(str(FRONTEND_URL or "https://capeoreoinvestments.workers.dev").rstrip("/"), quote=True)
+    subject = "Welcome to Cape Oreo Investing"
+    text_body = (
+        f"Hello {greeting_name},\n\n"
+        "Welcome to Cape Oreo Investing. We're glad you've registered.\n\n"
+        "Your registration has been received. Please look for a separate email titled "
+        "'Verify your Cape Oreo account'. Verify your email address before signing in.\n\n"
+        f"Explore Cape Oreo Investing: {safe_home}\n\n"
+        "Once your deposit wallet has been assigned to your account, you can find its deposit address in the Deposit section of your dashboard. "
+        "After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within 30 minutes. "
+        "Timing can vary with network congestion or additional security checks.\n\n"
+        "You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within one hour, subject to account verification, available balance, security checks and network conditions.\n\n"
+        "Explore market information and account tools at your own pace. Market information is provided for general information and is not personal investment advice.\n\n"
+        "Cape Oreo Investing\n"
+        "Clear information. Informed decisions."
+    )
+    bg = style["background"]
+    surface = style["surface"]
+    accent = style["accent"]
+    ink = style["ink"]
+    muted = style["muted"]
+    button = style["button"]
+    button_ink = style["button_ink"]
+    border = style["border"]
+    html_body = f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Welcome to Cape Oreo Investing</title></head>
+<body style="margin:0;padding:28px 12px;background:{bg};font-family:Arial,Helvetica,sans-serif;color:{ink};">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr><td align="center">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background:{surface};border:1px solid {border};border-radius:18px;border-collapse:separate;overflow:hidden;">
+<tr><td align="center" style="padding:32px 26px 24px;background:{surface};">
+<div style="font-size:29px;line-height:1.15;font-weight:800;letter-spacing:1.4px;color:{ink};">CAPE OREO</div>
+<div style="padding-top:7px;font-size:14px;line-height:1.3;font-weight:700;letter-spacing:3px;color:{accent};">INVESTING</div>
+<div style="margin:19px auto 0;width:64px;height:2px;background:{accent};font-size:1px;line-height:1px;">&nbsp;</div>
+</td></tr>
+<tr><td style="padding:26px 30px 10px;">
+<p style="margin:0 0 12px;font-size:13px;line-height:1.4;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:{accent};">A warm welcome</p>
+<h1 style="margin:0 0 20px;font-size:30px;line-height:1.22;font-weight:700;color:{ink};">Welcome to Cape Oreo Investing.</h1>
+<p style="margin:0 0 16px;font-size:17px;line-height:1.6;color:{ink};">Hello {safe_name},</p>
+<p style="margin:0 0 16px;font-size:16px;line-height:1.7;color:{muted};">Thank you for registering. We're pleased to welcome you to Cape Oreo Investing.</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your registration has been received. Please look for a separate email titled <strong style="color:{ink};">Verify your Cape Oreo account</strong>. Your email address must be verified before you can sign in.</p>
+<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Your deposit wallet</h2>
+<p style="margin:0 0 16px;font-size:15px;line-height:1.7;color:{muted};">Once your deposit wallet has been assigned to your account, you can find its deposit address in the <strong style="color:{ink};">Deposit</strong> section of your dashboard. After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within <strong style="color:{ink};">30 minutes</strong>. Timing can vary with network congestion or additional security checks.</p>
+<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Withdrawals</h2>
+<p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:{muted};">You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within <strong style="color:{ink};">one hour</strong>, subject to account verification, available balance, security checks and network conditions.</p>
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 24px;border-collapse:separate;"><tr><td align="center" bgcolor="{button}" style="border-radius:999px;padding:15px 24px;"><a href="{safe_home}" style="display:inline-block;color:{button_ink};text-decoration:none;font-size:15px;line-height:1.3;font-weight:700;">Open Your Dashboard</a></td></tr></table>
+<p style="margin:0 0 24px;font-size:14px;line-height:1.65;color:{muted};">Explore market information and account tools at your own pace. Market information is general information, not personal investment advice.</p>
+</td></tr>
+<tr><td style="padding:0 30px;"><div style="height:1px;background:{border};font-size:1px;line-height:1px;">&nbsp;</div></td></tr>
+<tr><td align="center" style="padding:22px 26px 28px;">
+<p style="margin:0 0 7px;font-size:14px;line-height:1.5;font-weight:700;color:{ink};">Cape Oreo Investing</p>
+<p style="margin:0;font-size:13px;line-height:1.5;color:{muted};">Clear information. Informed decisions.</p>
+</td></tr>
+</table></td></tr></table>
+</body></html>"""
+    return subject, text_body, html_body
+
+
+def _send_welcome_email(to, name):
+    """Send only after an owner activates a template; never affect registration on mail failure."""
+    try:
+        if _owner_setting_get("welcome_email_active") != "1":
+            return {"email_sent": False, "attempted": False, "provider": "not_sent", "reason": "Welcome email is not activated."}
+        template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
+        subject, text_body, html_body = _welcome_email_content(name, template_id)
+        result = send_email(to, subject, text_body, html_body=html_body)
+        result["attempted"] = True
+        result["template_id"] = template_id
+        return result
+    except Exception as exc:
+        return {"email_sent": False, "attempted": True, "provider": "welcome_email", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
 # --- Email: Gmail API over HTTPS by default; SMTP is an explicit fallback only. ---
 def _google_oauth_access_token():
     client_id = os.environ.get("GMAIL_CLIENT_ID", "").strip()
@@ -5189,6 +5309,49 @@ class H(BaseHTTPRequestHandler):
                     except: _snap = {}
                 if not _row and not _cfg: return self._json(200, {"ok": True, "version": 0, "snapshot": {}, "note": "", "created_at": None})
                 return self._json(200, {"ok": True, "version": _row["version"] if _row else 0, "snapshot": _snap, "note": _row["note"] if _row else "", "created_at": _row["created_at"] if _row else None})
+            # Owner-controlled welcome email: private settings and preview never expose recipient data.
+            if path == "/api/owner/welcome-email/preview" and method == "GET":
+                _ok, _err = self._require_owner({})
+                if not _ok: return self._json(401, _err)
+                _template_id = str((query.get("template_id") or ["signature-gold"])[0] or "signature-gold")
+                try:
+                    _subject, _text_body, _html_body = _welcome_email_content("Sample Name", _template_id)
+                except ValueError as exc:
+                    return self._json(400, {"ok": False, "error": str(exc)})
+                return self._json(200, {"ok": True, "template_id": _template_id, "subject": _subject, "html": _html_body})
+            if path == "/api/owner/welcome-email" and method == "GET":
+                _ok, _err = self._require_owner({})
+                if not _ok: return self._json(401, _err)
+                _template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
+                if _template_id not in WELCOME_EMAIL_TEMPLATES: _template_id = "signature-gold"
+                return self._json(200, {"ok": True, "active": _owner_setting_get("welcome_email_active") == "1", "template_id": _template_id, "templates": [{"id": _key, "name": _value["name"], "description": _value["description"]} for _key, _value in WELCOME_EMAIL_TEMPLATES.items()]})
+            if path == "/api/owner/welcome-email" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _template_id = str(body.get("template_id", "") or "").strip()
+                _active = body.get("active")
+                if _template_id not in WELCOME_EMAIL_TEMPLATES:
+                    return self._json(400, {"ok": False, "error": "Choose one of the three available welcome email styles."})
+                if not isinstance(_active, bool):
+                    return self._json(400, {"ok": False, "error": "active must be true or false."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _now = now_iso()
+                    _db.execute("INSERT INTO owner_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("welcome_email_template", _template_id, _now))
+                    _db.execute("INSERT INTO owner_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("welcome_email_active", "1" if _active else "0", _now))
+                    _db.commit()
+                except Exception:
+                    try:
+                        if _db: _db.rollback()
+                    except Exception: pass
+                    return self._json(503, {"ok": False, "error": "Welcome email settings could not be saved. Please try again."})
+                finally:
+                    try:
+                        if _db: _db.close()
+                    except Exception: pass
+                self._audit("owner", "welcome_email_activated" if _active else "welcome_email_deactivated", _template_id, "Welcome email style %s; active=%s" % (_template_id, _active), self._ip())
+                return self._json(200, {"ok": True, "active": _active, "template_id": _template_id, "template_name": WELCOME_EMAIL_TEMPLATES[_template_id]["name"], "message": "Welcome email activated for new registrations." if _active else "Welcome emails deactivated."})
             # Fix 6: SMTP test (owner) - sends test email to SUPPORT_EMAIL
             if path == "/api/email/test" and method == "POST":
                 _ok, _err = self._require_owner(body)
@@ -6550,12 +6713,15 @@ class H(BaseHTTPRequestHandler):
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = _send_verification_email(email, name, link)
         _log_email_delivery("verification_registration", em)
+        welcome_em = _send_welcome_email(email, name)
+        if welcome_em.get("attempted"):
+            _log_email_delivery("welcome_registration", welcome_em)
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
         try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
         except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "welcome_email_sent": bool(welcome_em.get("email_sent")), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
