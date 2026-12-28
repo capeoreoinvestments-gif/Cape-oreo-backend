@@ -67,13 +67,19 @@ class Request:
     def _require_owner(self, body):
         return self.owner, None if self.owner else {"error": "Owner session required"}
 
+    def _cookie_value(self, name):
+        return ""
+
+    def _require_editor_or_owner(self, body):
+        return self.owner, None if self.owner else {"error": "Editor session required"}
+
     def _audit(self, *args, **kwargs):
         return None
 
     def _ip(self):
         return "127.0.0.1"
 
-    def _json(self, status, payload):
+    def _json(self, status, payload, extra_headers=None):
         result = (status, payload)
         self.responses.append(result)
         return result
