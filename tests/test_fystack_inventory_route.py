@@ -9,7 +9,7 @@ import app as backend
 class Request:
     def __init__(self, path="/api/owner/fystack/wallets", headers=None):
         self.path = path
-        self.headers = headers or {"X-Owner-Token": "signed-owner-session"}
+        self.headers = headers if headers is not None else {}
         self._request_id = ""
         self._json = lambda code, payload: (code, payload)
         self._require_owner = lambda body: backend.H._require_owner(self, body)

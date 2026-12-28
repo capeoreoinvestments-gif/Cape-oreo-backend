@@ -19,6 +19,7 @@ FIXES vs old file:
 Env vars (set on Render, never in frontend):
   OWNER_HASH            sha256 hex of owner passcode (preferred) OR
   OWNER_PASSCODE        plain passcode, hashed in memory on boot (set one, not both in code)
+  OWNER_MFA_ENCRYPTION_KEY  URL-safe base64 32-byte key for encrypted authenticator secret storage; do not rotate without MFA migration
   JWT_SECRET            long random string for auth tokens (required in production)
   CORS_ORIGINS          comma list, default https://1investor.capeoreoinvestments.workers.dev
   DATABASE_URL          Supabase PostgreSQL connection string (session pooler, port 5432)
@@ -30,7 +31,7 @@ Env vars (set on Render, never in frontend):
   ENABLE_WITHDRAWALS    "true" only after a compliant payout workflow is configured
   FRONTEND_URL          default https://1investor.capeoreoinvestments.workers.dev
 """
-import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math, uuid
+import os, json, hashlib, hmac, secrets, time, re, smtplib, base64, ipaddress, urllib.request, urllib.parse, urllib.error, math, uuid, struct
 import psycopg
 from argon2 import PasswordHasher
 from fystack_client import FystackAPIError, FystackClient, FystackConfigurationError
@@ -41,6 +42,8 @@ from fystack_webhooks import (
 )
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.message import EmailMessage
+from nacl.secret import SecretBox
+from nacl.exceptions import CryptoError
 import html
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
@@ -764,25 +767,32 @@ def verify_token(token):
 # Owner access uses a short-lived server-signed session, never the reusable passcode hash.
 OWNER_SESSION_TTL = 15 * 60
 
-def make_owner_token():
+OWNER_COOKIE_NAME = "__Host-cape-oreo-owner"
+EDITOR_COOKIE_NAME = "__Host-cape-oreo-editor"
+
+def make_owner_token(scope="owner"):
+    if scope not in ("owner", "editor"):
+        raise ValueError("Invalid owner session scope")
     key = _active_signing_key()
     if not key:
         raise RuntimeError("JWT_SECRET env is required")
     exp = int(time.time()) + OWNER_SESSION_TTL
     nonce = secrets.token_urlsafe(18)
-    binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
-    payload = f"owner.{exp}.{nonce}.{binding}"
+    binding_prefix = "owner-binding-v2:" if scope == "owner" else "editor-binding-v2:"
+    binding = hmac.new(key.encode(), (binding_prefix + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+    payload = f"{scope}.{exp}.{nonce}.{binding}"
     sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
-def verify_owner_token(token):
+def verify_owner_token(token, scope="owner"):
     try:
         prefix, exp, nonce, binding, sig = str(token or "").rsplit(".", 4)
         exp_i = int(exp)
-        if prefix != "owner" or exp_i <= time.time() or exp_i > time.time() + OWNER_SESSION_TTL + 30 or len(nonce) < 20:
+        if prefix != scope or scope not in ("owner", "editor") or exp_i <= time.time() or exp_i > time.time() + OWNER_SESSION_TTL + 30 or len(nonce) < 20:
             return False
+        binding_prefix = "owner-binding-v2:" if scope == "owner" else "editor-binding-v2:"
         for key in _get_signing_keys():
-            expected_binding = hmac.new(key.encode(), ("owner-binding:" + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
+            expected_binding = hmac.new(key.encode(), (binding_prefix + owner_hash()).encode(), hashlib.sha256).hexdigest()[:24]
             if not hmac.compare_digest(expected_binding, binding):
                 continue
             payload = f"{prefix}.{exp}.{nonce}.{binding}"
@@ -792,6 +802,111 @@ def verify_owner_token(token):
         return False
     except Exception:
         return False
+
+def _owner_mfa_box():
+    raw = os.environ.get("OWNER_MFA_ENCRYPTION_KEY", "").strip()
+    if not raw:
+        return None
+    try:
+        key = base64.urlsafe_b64decode(raw + ("=" * (-len(raw) % 4)))
+    except Exception:
+        return None
+    if len(key) != SecretBox.KEY_SIZE:
+        return None
+    return SecretBox(key)
+
+def _owner_setting_get(key):
+    db = get_db()
+    try:
+        row = db.execute("SELECT value FROM owner_settings WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row and row["value"] is not None else ""
+    finally:
+        db.close()
+
+def _owner_setting_set(key, value):
+    db = get_db()
+    try:
+        db.execute(
+            "INSERT INTO owner_settings (key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at",
+            (key, str(value), now_iso()),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+def _owner_setting_delete(key):
+    db = get_db()
+    try:
+        db.execute("DELETE FROM owner_settings WHERE key=?", (key,))
+        db.commit()
+    finally:
+        db.close()
+
+def _owner_mfa_encrypt(secret):
+    box = _owner_mfa_box()
+    if box is None:
+        raise RuntimeError("Owner MFA encryption key is not configured")
+    encrypted = box.encrypt(str(secret).encode("ascii"))
+    return base64.urlsafe_b64encode(bytes(encrypted)).decode("ascii")
+
+def _owner_mfa_decrypt(ciphertext):
+    box = _owner_mfa_box()
+    if box is None:
+        raise RuntimeError("Owner MFA encryption key is not configured")
+    try:
+        raw = base64.urlsafe_b64decode(str(ciphertext).encode("ascii"))
+        return box.decrypt(raw).decode("ascii")
+    except (CryptoError, ValueError, UnicodeDecodeError):
+        raise RuntimeError("Owner MFA secret could not be decrypted")
+
+def _owner_mfa_enabled():
+    return _owner_setting_get("owner_mfa_enabled") == "1"
+
+def _new_totp_secret():
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+def _totp_counter(secret, code, now=None):
+    code = str(code or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    try:
+        padded = secret + ("=" * (-len(secret) % 8))
+        key = base64.b32decode(padded, casefold=True)
+    except Exception:
+        return None
+    current = int((time.time() if now is None else now) // 30)
+    for counter in (current, current - 1, current + 1):
+        if counter < 0:
+            continue
+        digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+        offset = digest[-1] & 0x0F
+        number = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 1000000
+        if hmac.compare_digest(f"{number:06d}", code):
+            return counter
+    return None
+
+def _owner_mfa_consume_counter(counter):
+    # Atomic compare-and-set prevents reuse of the same authenticator code.
+    db = get_db()
+    try:
+        result = db.execute(
+            "INSERT INTO owner_settings (key, value, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at "
+            "WHERE CAST(owner_settings.value AS BIGINT) < CAST(EXCLUDED.value AS BIGINT)",
+            ("owner_mfa_last_counter", str(int(counter)), now_iso()),
+        )
+        db.commit()
+        return getattr(result, "rowcount", 0) == 1
+    finally:
+        db.close()
+
+def _owner_cookie_header(scope, token="", clear=False):
+    name = OWNER_COOKIE_NAME if scope == "owner" else EDITOR_COOKIE_NAME
+    if clear:
+        return f"{name}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax"
+    return f"{name}={token}; Path=/; Max-Age={OWNER_SESSION_TTL}; Secure; HttpOnly; SameSite=Lax"
+
 
 def rate_limited(ip, kind, limit, window_s):
     """Persistent, fail-closed per-operation limits; only an HMAC fingerprint is stored."""
@@ -1238,6 +1353,126 @@ def _send_verification_email(to, name, link):
     return send_email(to, subject, text_body, html_body=html_body)
 
 
+WELCOME_EMAIL_TEMPLATES = {
+    "signature-gold": {
+        "name": "Signature Gold",
+        "description": "A premium, dark navy layout with warm gold detailing and a confident editorial feel.",
+        "background": "#07111F",
+        "surface": "#102033",
+        "accent": "#D8B66A",
+        "ink": "#F7F4EC",
+        "muted": "#C8D0D9",
+        "button": "#D8B66A",
+        "button_ink": "#101A29",
+        "border": "#8D7546",
+    },
+    "institutional-blue": {
+        "name": "Institutional Blue",
+        "description": "A crisp white-and-navy design with cool blue accents and a formal institutional tone.",
+        "background": "#EEF3F8",
+        "surface": "#FFFFFF",
+        "accent": "#087EAA",
+        "ink": "#172B43",
+        "muted": "#526579",
+        "button": "#173B61",
+        "button_ink": "#FFFFFF",
+        "border": "#D5E0EA",
+    },
+    "warm-neutral": {
+        "name": "Warm Neutral",
+        "description": "A softer ivory and forest-green treatment with restrained champagne accents.",
+        "background": "#F4F0E8",
+        "surface": "#FFFCF6",
+        "accent": "#A88346",
+        "ink": "#29382F",
+        "muted": "#69756C",
+        "button": "#40584A",
+        "button_ink": "#FFFFFF",
+        "border": "#E5DCCB",
+    },
+}
+
+
+def _welcome_email_content(name, template_id="signature-gold"):
+    """Return the independent post-registration welcome email in the selected style."""
+    if template_id not in WELCOME_EMAIL_TEMPLATES:
+        raise ValueError("Unsupported welcome email style")
+    style = WELCOME_EMAIL_TEMPLATES[template_id]
+    greeting_name = str(name or "there").strip() or "there"
+    safe_name = html.escape(greeting_name, quote=True)
+    safe_home = html.escape(str(FRONTEND_URL or "https://capeoreoinvestments.workers.dev").rstrip("/"), quote=True)
+    subject = "Welcome to Cape Oreo Investing"
+    text_body = (
+        f"Hello {greeting_name},\n\n"
+        "Welcome to Cape Oreo Investing. We're glad you've registered.\n\n"
+        "Your registration has been received. Please look for a separate email titled "
+        "'Verify your Cape Oreo account'. Verify your email address before signing in.\n\n"
+        f"Explore Cape Oreo Investing: {safe_home}\n\n"
+        "Once your deposit wallet has been assigned to your account, you can find its deposit address in the Deposit section of your dashboard. "
+        "After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within 30 minutes. "
+        "Timing can vary with network congestion or additional security checks.\n\n"
+        "You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within one hour, subject to account verification, available balance, security checks and network conditions.\n\n"
+        "Explore market information and account tools at your own pace. Market information is provided for general information and is not personal investment advice.\n\n"
+        "Cape Oreo Investing\n"
+        "Clear information. Informed decisions."
+    )
+    bg = style["background"]
+    surface = style["surface"]
+    accent = style["accent"]
+    ink = style["ink"]
+    muted = style["muted"]
+    button = style["button"]
+    button_ink = style["button_ink"]
+    border = style["border"]
+    html_body = f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Welcome to Cape Oreo Investing</title></head>
+<body style="margin:0;padding:28px 12px;background:{bg};font-family:Arial,Helvetica,sans-serif;color:{ink};">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr><td align="center">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background:{surface};border:1px solid {border};border-radius:18px;border-collapse:separate;overflow:hidden;">
+<tr><td align="center" style="padding:32px 26px 24px;background:{surface};">
+<div style="font-size:29px;line-height:1.15;font-weight:800;letter-spacing:1.4px;color:{ink};">CAPE OREO</div>
+<div style="padding-top:7px;font-size:14px;line-height:1.3;font-weight:700;letter-spacing:3px;color:{accent};">INVESTING</div>
+<div style="margin:19px auto 0;width:64px;height:2px;background:{accent};font-size:1px;line-height:1px;">&nbsp;</div>
+</td></tr>
+<tr><td style="padding:26px 30px 10px;">
+<p style="margin:0 0 12px;font-size:13px;line-height:1.4;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:{accent};">A warm welcome</p>
+<h1 style="margin:0 0 20px;font-size:30px;line-height:1.22;font-weight:700;color:{ink};">Welcome to Cape Oreo Investing.</h1>
+<p style="margin:0 0 16px;font-size:17px;line-height:1.6;color:{ink};">Hello {safe_name},</p>
+<p style="margin:0 0 16px;font-size:16px;line-height:1.7;color:{muted};">Thank you for registering. We're pleased to welcome you to Cape Oreo Investing.</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your registration has been received. Please look for a separate email titled <strong style="color:{ink};">Verify your Cape Oreo account</strong>. Your email address must be verified before you can sign in.</p>
+<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Your deposit wallet</h2>
+<p style="margin:0 0 16px;font-size:15px;line-height:1.7;color:{muted};">Once your deposit wallet has been assigned to your account, you can find its deposit address in the <strong style="color:{ink};">Deposit</strong> section of your dashboard. After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within <strong style="color:{ink};">30 minutes</strong>. Timing can vary with network congestion or additional security checks.</p>
+<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Withdrawals</h2>
+<p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:{muted};">You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within <strong style="color:{ink};">one hour</strong>, subject to account verification, available balance, security checks and network conditions.</p>
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 24px;border-collapse:separate;"><tr><td align="center" bgcolor="{button}" style="border-radius:999px;padding:15px 24px;"><a href="{safe_home}" style="display:inline-block;color:{button_ink};text-decoration:none;font-size:15px;line-height:1.3;font-weight:700;">Open Your Dashboard</a></td></tr></table>
+<p style="margin:0 0 24px;font-size:14px;line-height:1.65;color:{muted};">Explore market information and account tools at your own pace. Market information is general information, not personal investment advice.</p>
+</td></tr>
+<tr><td style="padding:0 30px;"><div style="height:1px;background:{border};font-size:1px;line-height:1px;">&nbsp;</div></td></tr>
+<tr><td align="center" style="padding:22px 26px 28px;">
+<p style="margin:0 0 7px;font-size:14px;line-height:1.5;font-weight:700;color:{ink};">Cape Oreo Investing</p>
+<p style="margin:0;font-size:13px;line-height:1.5;color:{muted};">Clear information. Informed decisions.</p>
+</td></tr>
+</table></td></tr></table>
+</body></html>"""
+    return subject, text_body, html_body
+
+
+def _send_welcome_email(to, name):
+    """Send only after an owner activates a template; never affect registration on mail failure."""
+    try:
+        if _owner_setting_get("welcome_email_active") != "1":
+            return {"email_sent": False, "attempted": False, "provider": "not_sent", "reason": "Welcome email is not activated."}
+        template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
+        subject, text_body, html_body = _welcome_email_content(name, template_id)
+        result = send_email(to, subject, text_body, html_body=html_body)
+        result["attempted"] = True
+        result["template_id"] = template_id
+        return result
+    except Exception as exc:
+        return {"email_sent": False, "attempted": True, "provider": "welcome_email", "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
 # --- Email: Gmail API over HTTPS by default; SMTP is an explicit fallback only. ---
 def _google_oauth_access_token():
     client_id = os.environ.get("GMAIL_CLIENT_ID", "").strip()
@@ -1610,7 +1845,7 @@ class H(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin", "")
         if origin and H._origin_is_trusted(self, origin):
             self.send_header("Access-Control-Allow-Origin", origin.rstrip("/"))
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Owner-Token")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Max-Age", "600")
         self.send_header("Vary", "Origin")
@@ -1622,11 +1857,13 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Request-ID", getattr(self, "_request_id", ""))
-    def _json(self, code, obj):
+    def _json(self, code, obj, extra_headers=None):
         body = json.dumps(obj).encode()
         self.send_response(code); self._cors()
         self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body)))
         self._security_headers()
+        for header_name, header_value in (extra_headers or []):
+            self.send_header(str(header_name), str(header_value))
         self.end_headers(); self.wfile.write(body)
     def do_OPTIONS(self):
         self._request_id = secrets.token_hex(12)
@@ -1773,16 +2010,33 @@ class H(BaseHTTPRequestHandler):
             try: db.close()
             except Exception: pass
             return None
+    def _cookie_value(self, name):
+        for part in (self.headers.get("Cookie", "") or "").split(";"):
+            key, sep, value = part.strip().partition("=")
+            if sep and key == name:
+                return value.strip()
+        return ""
+
     def _require_owner(self, body):
         if not owner_hash():
             return (False, {"error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
-        # Only short-lived signed sessions are accepted; never accept reusable passcode hashes or URL credentials.
-        given = str((body or {}).get("ownerToken", "") or self.headers.get("X-Owner-Token", "") or "").strip()
+        # Only the new Secure, HttpOnly owner cookie is accepted. The v2
+        # binding also rejects tokens issued before the cookie-only rollout.
+        given = str(self._cookie_value(OWNER_COOKIE_NAME) or "").strip()
         if not given:
             return (False, {"error": "Owner session required. Unlock the owner portal again."})
-        if not verify_owner_token(given):
+        if not verify_owner_token(given, "owner"):
             return (False, {"error": "Owner session expired or invalid. Unlock the owner portal again."})
         return (True, None)
+
+    def _require_editor_or_owner(self, body):
+        owner_ok, owner_error = self._require_owner(body)
+        if owner_ok:
+            return (True, None)
+        editor_token = str(self._cookie_value(EDITOR_COOKIE_NAME) or "").strip()
+        if editor_token and verify_owner_token(editor_token, "editor"):
+            return (True, None)
+        return (False, {"error": "Editor session expired or invalid. Unlock the Visual Editor again."})
     def _audit(self, actor, action, target, detail, ip=""):
         try:
             db = get_db(); db.execute("INSERT INTO audit_log (id,actor,action,target,detail,ip,created_at) VALUES (?,?,?,?,?,?,?)", ("aud-" + secrets.token_hex(8), str(actor or ""), str(action or ""), str(target or ""), str(detail or "")[:2000], str(ip or ""), now_iso())); db.commit(); db.close()
@@ -3124,8 +3378,7 @@ class H(BaseHTTPRequestHandler):
             # Owner-only Fystack workspace inventory. Read-only and deliberately
             # excludes balances, assets, addresses, wallet labels, and credentials.
             if path == "/api/owner/fystack/wallets" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 try:
@@ -3215,7 +3468,7 @@ class H(BaseHTTPRequestHandler):
                     "note": "Provider IDs are not Cape Oreo customer IDs. Ownership is verified only for an explicit, audited customer binding; unbound wallets remain unverified.",
                 })
             if path == "/api/owner/fystack/bitcoin-withdrawals" and method == "GET":
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": self.headers.get("X-Owner-Token", "")})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 try:
@@ -3838,8 +4091,7 @@ class H(BaseHTTPRequestHandler):
                     return self._json(503, {"error": "Bitcoin withdrawal rejection could not be recorded"})
 
             if path == "/api/owner/fystack/customer-referral-code" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 _email = str(query.get("email", [""])[0] or "").strip().lower()
@@ -4481,8 +4733,7 @@ class H(BaseHTTPRequestHandler):
             # Owner-only read-only Bitcoin Mainnet network/asset discovery.
             # Do not assume network or asset UUIDs; resolve them from Fystack.
             if path == "/api/owner/fystack/bitcoin-config" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 try:
@@ -4545,8 +4796,7 @@ class H(BaseHTTPRequestHandler):
             # Owner-only, read-only Fystack transaction reconciliation view.
             # Address fields and provider wallet labels are deliberately excluded.
             if path == "/api/owner/fystack/transactions" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 _direction = query.get("direction", ["in"])[0]
@@ -4644,8 +4894,7 @@ class H(BaseHTTPRequestHandler):
                 })
             # Owner-only provider webhook-key check; never returns either key value.
             if path == "/api/owner/fystack/webhook-key-status" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 _configured = os.environ.get("FYSTACK_WEBHOOK_PUBLIC_KEY", "").strip().lower()
@@ -4683,8 +4932,7 @@ class H(BaseHTTPRequestHandler):
             # Owner-only Fystack webhook inbox for customer-wallet reconciliation.
             # Persisted payloads are already sanitized and omit blockchain addresses.
             if path == "/api/owner/fystack/webhooks" and method == "GET":
-                _owner_token = self.headers.get("X-Owner-Token", "")
-                _owner_ok, _owner_error = self._require_owner({"ownerToken": _owner_token})
+                _owner_ok, _owner_error = self._require_owner({})
                 if not _owner_ok:
                     return self._json(401, _owner_error)
                 try:
@@ -4801,8 +5049,7 @@ class H(BaseHTTPRequestHandler):
                 return self._market(path, query)
             # Owner-only payout inventory, including verification notes and non-public drafts.
             if path == "/api/payouts/all" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); rows = db.execute("SELECT id,data,created_at,updated_at FROM collections WHERE collection='cape-oreo-payouts' ORDER BY created_at DESC").fetchall(); db.close()
                 items = []
@@ -4959,8 +5206,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(201, {"ok": True, "payout": _pay})
             # Fix 3: Owner deposits list (all users)
             if path == "/api/deposits/all" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -5047,8 +5293,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "snapshot": _public})
             # Fix 4: Editor current snapshot - private owner read
             if path == "/api/editor/current" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "") or (self.headers.get("X-Owner-Token", ""))
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_editor_or_owner(body)
                 if not _ok: return self._json(401, _err)
                 # Private editor snapshot: owner-only. The public app gets a sanitized settings view.
                 db = get_db()
@@ -5064,6 +5309,49 @@ class H(BaseHTTPRequestHandler):
                     except: _snap = {}
                 if not _row and not _cfg: return self._json(200, {"ok": True, "version": 0, "snapshot": {}, "note": "", "created_at": None})
                 return self._json(200, {"ok": True, "version": _row["version"] if _row else 0, "snapshot": _snap, "note": _row["note"] if _row else "", "created_at": _row["created_at"] if _row else None})
+            # Owner-controlled welcome email: private settings and preview never expose recipient data.
+            if path == "/api/owner/welcome-email/preview" and method == "GET":
+                _ok, _err = self._require_owner({})
+                if not _ok: return self._json(401, _err)
+                _template_id = str((query.get("template_id") or ["signature-gold"])[0] or "signature-gold")
+                try:
+                    _subject, _text_body, _html_body = _welcome_email_content("Sample Name", _template_id)
+                except ValueError as exc:
+                    return self._json(400, {"ok": False, "error": str(exc)})
+                return self._json(200, {"ok": True, "template_id": _template_id, "subject": _subject, "html": _html_body})
+            if path == "/api/owner/welcome-email" and method == "GET":
+                _ok, _err = self._require_owner({})
+                if not _ok: return self._json(401, _err)
+                _template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
+                if _template_id not in WELCOME_EMAIL_TEMPLATES: _template_id = "signature-gold"
+                return self._json(200, {"ok": True, "active": _owner_setting_get("welcome_email_active") == "1", "template_id": _template_id, "templates": [{"id": _key, "name": _value["name"], "description": _value["description"]} for _key, _value in WELCOME_EMAIL_TEMPLATES.items()]})
+            if path == "/api/owner/welcome-email" and method == "POST":
+                _ok, _err = self._require_owner(body)
+                if not _ok: return self._json(401, _err)
+                _template_id = str(body.get("template_id", "") or "").strip()
+                _active = body.get("active")
+                if _template_id not in WELCOME_EMAIL_TEMPLATES:
+                    return self._json(400, {"ok": False, "error": "Choose one of the three available welcome email styles."})
+                if not isinstance(_active, bool):
+                    return self._json(400, {"ok": False, "error": "active must be true or false."})
+                _db = None
+                try:
+                    _db = get_db()
+                    _now = now_iso()
+                    _db.execute("INSERT INTO owner_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("welcome_email_template", _template_id, _now))
+                    _db.execute("INSERT INTO owner_settings (key,value,updated_at) VALUES (?,?,?) ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=EXCLUDED.updated_at", ("welcome_email_active", "1" if _active else "0", _now))
+                    _db.commit()
+                except Exception:
+                    try:
+                        if _db: _db.rollback()
+                    except Exception: pass
+                    return self._json(503, {"ok": False, "error": "Welcome email settings could not be saved. Please try again."})
+                finally:
+                    try:
+                        if _db: _db.close()
+                    except Exception: pass
+                self._audit("owner", "welcome_email_activated" if _active else "welcome_email_deactivated", _template_id, "Welcome email style %s; active=%s" % (_template_id, _active), self._ip())
+                return self._json(200, {"ok": True, "active": _active, "template_id": _template_id, "template_name": WELCOME_EMAIL_TEMPLATES[_template_id]["name"], "message": "Welcome email activated for new registrations." if _active else "Welcome emails deactivated."})
             # Fix 6: SMTP test (owner) - sends test email to SUPPORT_EMAIL
             if path == "/api/email/test" and method == "POST":
                 _ok, _err = self._require_owner(body)
@@ -5075,8 +5363,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200 if _res.get("email_sent") else 502, {"ok": bool(_res.get("email_sent")), "email_sent": bool(_res.get("email_sent")), "provider": _res.get("provider", _provider), "detail": _res})
             # Fix 2: Owner wallets list (same as public, owner-gated)
             if path == "/api/wallets" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _w = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-wallets' ORDER BY created_at DESC LIMIT 1").fetchone(); db.close()
                 _wl = []
@@ -5122,19 +5409,124 @@ class H(BaseHTTPRequestHandler):
                 if not bool(row["email_verified"]): return self._json(403, {"error": "Email verification required. Verify your email before accessing your account.", "code": "EMAIL_NOT_VERIFIED"})
                 return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
             # Settings / wallets - owner only, no bypass
-            # Owner verify - Editor unlock
+            if path == "/api/owner/mfa/setup" and method == "POST":
+                if rate_limited(self._ip(), "owner_mfa_setup", 5, 900):
+                    return self._json(429, {"ok": False, "error": "Too many MFA setup attempts. Try again later."})
+                _oh = str(body.get("ownerHash", "") or "").lower().strip()
+                _configured_owner = owner_hash()
+                if not _configured_owner or not hmac.compare_digest(_oh, _configured_owner):
+                    self._audit("owner", "owner_mfa_setup_denied", "owner", "Owner passcode verification failed", self._ip())
+                    return self._json(401, {"ok": False, "error": "Owner passcode verification failed."})
+                if _owner_mfa_enabled():
+                    return self._json(409, {"ok": False, "error": "Owner MFA is already enabled. Contact the administrator to reset it."})
+                try:
+                    _secret = _new_totp_secret()
+                    _encrypted = _owner_mfa_encrypt(_secret)
+                    _owner_setting_set("owner_mfa_pending_secret", _encrypted)
+                except RuntimeError as _mfa_error:
+                    return self._json(503, {"ok": False, "error": str(_mfa_error)})
+                _label = urllib.parse.quote("Cape Oreo Investing:Owner")
+                _issuer = urllib.parse.quote("Cape Oreo Investing")
+                _uri = f"otpauth://totp/{_label}?secret={_secret}&issuer={_issuer}&algorithm=SHA1&digits=6&period=30"
+                self._audit("owner", "owner_mfa_setup_started", "owner", "Authenticator enrollment started", self._ip())
+                return self._json(200, {"ok": True, "secret": _secret, "otpauth_uri": _uri, "issuer": "Cape Oreo Investing", "digits": 6, "period": 30})
+
+            if path == "/api/owner/mfa/enable" and method == "POST":
+                if rate_limited(self._ip(), "owner_mfa_enable", 5, 900):
+                    return self._json(429, {"ok": False, "error": "Too many MFA verification attempts. Try again later."})
+                _oh = str(body.get("ownerHash", "") or "").lower().strip()
+                _configured_owner = owner_hash()
+                if not _configured_owner or not hmac.compare_digest(_oh, _configured_owner):
+                    self._audit("owner", "owner_mfa_enable_denied", "owner", "Owner passcode verification failed", self._ip())
+                    return self._json(401, {"ok": False, "error": "Owner passcode verification failed."})
+                if _owner_mfa_enabled():
+                    return self._json(409, {"ok": False, "error": "Owner MFA is already enabled."})
+                try:
+                    _pending = _owner_setting_get("owner_mfa_pending_secret")
+                    if not _pending:
+                        return self._json(409, {"ok": False, "error": "Start MFA setup again before verifying your authenticator."})
+                    _secret = _owner_mfa_decrypt(_pending)
+                except RuntimeError as _mfa_error:
+                    return self._json(503, {"ok": False, "error": str(_mfa_error)})
+                _counter = _totp_counter(_secret, body.get("otp"))
+                if _counter is None:
+                    self._audit("owner", "owner_mfa_enable_denied", "owner", "Authenticator verification failed", self._ip())
+                    return self._json(401, {"ok": False, "error": "Authenticator code is incorrect or expired.", "code": "OTP_INVALID"})
+                if not _owner_mfa_consume_counter(_counter):
+                    self._audit("owner", "owner_mfa_enable_replay_blocked", "owner", "Previously used authenticator code rejected", self._ip())
+                    return self._json(401, {"ok": False, "error": "That authenticator code has already been used. Wait for the next code.", "code": "OTP_REPLAY"})
+                _owner_setting_set("owner_mfa_secret_enc", _pending)
+                _owner_setting_set("owner_mfa_enabled", "1")
+                _owner_setting_delete("owner_mfa_pending_secret")
+                _scope = str(body.get("scope", "owner") or "owner").lower()
+                if _scope not in ("owner", "editor"):
+                    _scope = "owner"
+                try:
+                    _token = make_owner_token(_scope)
+                except RuntimeError:
+                    return self._json(503, {"ok": False, "error": "Owner sessions are unavailable. Contact the site administrator."})
+                self._audit("owner", "owner_mfa_enabled", "owner", "Authenticator MFA enabled", self._ip())
+                return self._json(200, {"ok": True, "mfa_enabled": True, "expiresIn": OWNER_SESSION_TTL}, [
+                    ("Set-Cookie", _owner_cookie_header(_scope, _token))
+                ])
+
             if path == "/api/owner/verify" and method == "POST":
                 if rate_limited(self._ip(), "owner_verify", 5, 900) or rate_limited("global-owner", "owner_verify_global", 20, 900):
                     return self._json(429, {"ok": False, "error": "Too many owner verification attempts. Try again in 15 minutes."})
-                _oh = str(body.get("ownerHash","") or "").lower().strip()
+                _oh = str(body.get("ownerHash", "") or "").lower().strip()
                 if not _oh: return self._json(400, {"ok": False, "error": "ownerHash required"})
                 _configured_owner = owner_hash()
                 if not _configured_owner: return self._json(503, {"ok": False, "error": "Owner not configured. Set OWNER_HASH or OWNER_PASSCODE on Render."})
-                if not hmac.compare_digest(_oh, _configured_owner): return self._json(401, {"ok": False, "error": "Incorrect passcode"})
+                if not hmac.compare_digest(_oh, _configured_owner):
+                    self._audit("owner", "owner_login_denied", "owner", "Owner passcode verification failed", self._ip())
+                    return self._json(401, {"ok": False, "error": "Incorrect passcode"})
+                if not _owner_mfa_enabled():
+                    return self._json(403, {"ok": False, "error": "Set up an authenticator before unlocking the portal.", "code": "MFA_SETUP_REQUIRED"})
                 try:
-                    return self._json(200, {"ok": True, "ownerToken": make_owner_token(), "expiresIn": OWNER_SESSION_TTL})
+                    _secret = _owner_mfa_decrypt(_owner_setting_get("owner_mfa_secret_enc"))
+                except RuntimeError as _mfa_error:
+                    return self._json(503, {"ok": False, "error": str(_mfa_error)})
+                _otp = str(body.get("otp", "") or "").strip()
+                _counter = _totp_counter(_secret, _otp)
+                if _counter is None:
+                    if _otp:
+                        self._audit("owner", "owner_login_denied", "owner", "Authenticator verification failed", self._ip())
+                    return self._json(401, {"ok": False, "error": "Enter the current 6-digit authenticator code.", "code": "MFA_REQUIRED" if not _otp else "OTP_INVALID"})
+                if not _owner_mfa_consume_counter(_counter):
+                    self._audit("owner", "owner_login_replay_blocked", "owner", "Previously used authenticator code rejected", self._ip())
+                    return self._json(401, {"ok": False, "error": "That authenticator code has already been used. Wait for the next code.", "code": "OTP_REPLAY"})
+                _scope = str(body.get("scope", "owner") or "owner").lower()
+                if _scope not in ("owner", "editor"):
+                    return self._json(400, {"ok": False, "error": "Invalid session scope."})
+                try:
+                    _token = make_owner_token(_scope)
                 except RuntimeError:
                     return self._json(503, {"ok": False, "error": "Owner sessions are unavailable. Contact the site administrator."})
+                self._audit("owner", "owner_login", _scope, "MFA-verified session issued", self._ip())
+                return self._json(200, {"ok": True, "expiresIn": OWNER_SESSION_TTL, "scope": _scope}, [
+                    ("Set-Cookie", _owner_cookie_header(_scope, _token))
+                ])
+
+            if path == "/api/editor/session" and method == "GET":
+                _ok, _err = self._require_editor_or_owner({})
+                if not _ok:
+                    return self._json(401, _err)
+                _scope = "owner" if self._cookie_value(OWNER_COOKIE_NAME) else "editor"
+                return self._json(200, {"ok": True, "expiresIn": OWNER_SESSION_TTL, "scope": _scope})
+
+            if path == "/api/owner/session" and method == "GET":
+                _ok, _err = self._require_owner({})
+                if not _ok:
+                    return self._json(401, _err)
+                return self._json(200, {"ok": True, "expiresIn": OWNER_SESSION_TTL})
+
+            if path == "/api/owner/logout" and method == "POST":
+                _scope = str(body.get("scope", "owner") or "owner").lower()
+                if _scope not in ("owner", "editor"):
+                    _scope = "owner"
+                return self._json(200, {"ok": True, "logged_out": True, "scope": _scope}, [
+                    ("Set-Cookie", _owner_cookie_header(_scope, clear=True)),
+                ])
             if path == "/api/settings" and method == "POST":
                 ok, err = self._require_owner(body)
                 if not ok: return self._json(401 if ("incorrect" in str(err.get("error","")) or "required" in str(err.get("error",""))) else 503, err)
@@ -5333,7 +5725,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "total_paid": _total, "payout_count": len(_with_hash), "investors": int(_users), "rating": None, "reviews": None})
             # Canonical owner-editor publish. Keep the public site settings and editor snapshot in sync.
             if path == "/api/editor/publish" and method == "POST":
-                _ok, _err = self._require_owner(body)
+                _ok, _err = self._require_editor_or_owner(body)
                 if not _ok: return self._json(401, _err)
                 _snap = body.get("snapshot") or body.get("settings") or {}
                 if not isinstance(_snap, dict): return self._json(400, {"ok": False, "error": "snapshot required"})
@@ -5591,8 +5983,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); _rows = db.execute("SELECT id,email,amount,currency,wallet_address,status,payout_hash,created_at,decided_at FROM withdrawals WHERE email=? ORDER BY created_at DESC", (_em,)).fetchall(); db.close()
                 return self._json(200, {"ok": True, "withdrawals": [dict(r) for r in _rows]})
             if path == "/api/withdrawals/all" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _body2 = {"ownerToken": _oh}
+                _body2 = {}
                 _ok, _err = self._require_owner(_body2)
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
@@ -5612,8 +6003,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); _row = db.execute("SELECT id,status,created_at,decided_at,reason FROM kyc_submissions WHERE email=? ORDER BY created_at DESC LIMIT 1", (_em,)).fetchone(); db.close()
                 return self._json(200, {"ok": True, "kyc": dict(_row) if _row else None})
             if path == "/api/kyc/list" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -5718,14 +6108,12 @@ class H(BaseHTTPRequestHandler):
             # ---- UPGRADE 8: Market status handled above (before generic market handler) ----
             # ---- UPGRADE 9: Admin ----
             if path == "/api/admin/overview" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _u = db.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]; _p = db.execute("SELECT COUNT(*) c FROM users WHERE status='Pending'").fetchone()["c"]; _dep = db.execute("SELECT COALESCE(SUM(amount),0) s FROM deposits WHERE status='Credited'").fetchone()["s"]; _wd = db.execute("SELECT COUNT(*) c FROM withdrawals WHERE status='Pending'").fetchone()["c"]; _k = db.execute("SELECT COUNT(*) c FROM kyc_submissions WHERE status='Pending'").fetchone()["c"]; _t = db.execute("SELECT COUNT(*) c FROM contact_tickets WHERE status='Open'").fetchone()["c"]; db.close()
                 return self._json(200, {"ok": True, "overview": {"users": _u, "pending_users": _p, "total_deposits_credited": float(_dep or 0), "pending_withdrawals": _wd, "pending_kyc": _k, "open_tickets": _t}})
             if path == "/api/admin/users" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 _q = (query.get("q", [""])[0] or "").lower(); _st = query.get("status", [""])[0]; _pl = query.get("plan", [""])[0]
                 db = get_db()
@@ -5745,8 +6133,7 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 return self._json(200, {"ok": True, "users": _user_items, "count": len(_user_items)})
             if path == "/api/admin/audit" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 db = get_db()
                 _rows = db.execute("SELECT actor,action,target,detail,ip,created_at FROM audit_log ORDER BY created_at DESC LIMIT 200").fetchall()
@@ -5754,8 +6141,7 @@ class H(BaseHTTPRequestHandler):
                 db.close()
                 return self._json(200, {"ok": True, "audit": [dict(r) for r in _rows], "failed_logins": [dict(r) for r in _failed]})
             if path == "/api/admin/export" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 _kind = query.get("kind", ["users"])[0]
                 db = get_db()
@@ -5769,8 +6155,7 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "kind": _kind, "csv": "\n".join(_lines), "count": len(_rows)})
             # ---- UPGRADE 10+18: Tickets ----
             if path == "/api/tickets" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 _st = query.get("status", [""])[0]
                 db = get_db()
@@ -5804,13 +6189,12 @@ class H(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "status": _st})
             # Editor publish is handled by the canonical owner-editor handler above.
             if path == "/api/editor/versions" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_editor_or_owner(body)
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _rows = db.execute("SELECT version,note,created_at,created_by FROM editor_versions ORDER BY version DESC").fetchall(); db.close()
                 return self._json(200, {"ok": True, "versions": [dict(r) for r in _rows]})
             if path == "/api/editor/rollback" and method == "POST":
-                _ok, _err = self._require_owner(body)
+                _ok, _err = self._require_editor_or_owner(body)
                 if not _ok: return self._json(401, _err)
                 _ver = body.get("version")
                 try: _ver = int(_ver)
@@ -5827,8 +6211,7 @@ class H(BaseHTTPRequestHandler):
                 self._audit("owner", "editor_rollback", f"v{_ver}", "Rolled back editor", self._ip())
                 return self._json(200, {"ok": True, "version": _ver, "snapshot": _snap})
             if path == "/api/editor/preview" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_editor_or_owner(body)
                 if not _ok: return self._json(401, _err)
                 # v12: preview must read the same record the site reads (editor-settings), not the old backend-config copy.
                 db = get_db(); _cfg = db.execute("SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1").fetchone(); _ver = db.execute("SELECT version,created_at FROM editor_versions ORDER BY version DESC LIMIT 1").fetchone(); db.close()
@@ -5887,8 +6270,7 @@ class H(BaseHTTPRequestHandler):
                 db = get_db(); db.execute("INSERT INTO analytics_events (id,event,page,anon_id,created_at) VALUES (?,?,?,?,?)", ("an-" + secrets.token_hex(8), _ev, _pg, _anon, now_iso())); db.commit(); db.close()
                 return self._json(200, {"ok": True})
             if path == "/api/analytics/summary" and method == "GET":
-                _oh = self.headers.get("X-Owner-Token", "")
-                _ok, _err = self._require_owner({"ownerToken": _oh})
+                _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
                 db = get_db(); _by_ev = db.execute("SELECT event, COUNT(*) c FROM analytics_events GROUP BY event ORDER BY c DESC").fetchall(); _by_pg = db.execute("SELECT page, COUNT(*) c FROM analytics_events GROUP BY page ORDER BY c DESC LIMIT 20").fetchall(); _total = db.execute("SELECT COUNT(*) c FROM analytics_events").fetchone()["c"]; db.close()
                 return self._json(200, {"ok": True, "total_events": _total, "by_event": [dict(r) for r in _by_ev], "by_page": [dict(r) for r in _by_pg], "privacy": "Anonymous, cookie-free, no PII, no IP stored. Anon ID is a daily hash, not a user ID."})
@@ -6331,12 +6713,15 @@ class H(BaseHTTPRequestHandler):
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = _send_verification_email(email, name, link)
         _log_email_delivery("verification_registration", em)
+        welcome_em = _send_welcome_email(email, name)
+        if welcome_em.get("attempted"):
+            _log_email_delivery("welcome_registration", welcome_em)
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
         try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
         except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "welcome_email_sent": bool(welcome_em.get("email_sent")), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
