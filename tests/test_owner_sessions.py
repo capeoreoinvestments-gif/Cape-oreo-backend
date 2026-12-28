@@ -40,7 +40,7 @@ class OwnerSessionTests(unittest.TestCase):
     def test_expired_token_is_rejected(self):
         exp = int(time.time()) - 1
         nonce = secrets.token_urlsafe(18)
-        binding = hmac.new(TEST_KEY.encode(), ("owner-binding:" + OLD_OWNER_HASH).encode(), hashlib.sha256).hexdigest()[:24]
+        binding = hmac.new(TEST_KEY.encode(), ("owner-binding-v2:" + OLD_OWNER_HASH).encode(), hashlib.sha256).hexdigest()[:24]
         payload = f"owner.{exp}.{nonce}.{binding}"
         sig = hmac.new(TEST_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
         self.assertFalse(backend.verify_owner_token(f"{payload}.{sig}"))
@@ -53,17 +53,72 @@ class OwnerSessionTests(unittest.TestCase):
     def test_raw_owner_hash_is_not_accepted_as_api_credential(self):
         class Request:
             headers = {}
+            def _cookie_value(self, name):
+                return ""
         ok, error = backend.H._require_owner(Request(), {"ownerHash": OLD_OWNER_HASH})
         self.assertFalse(ok)
         self.assertIn("session", error["error"].lower())
 
-    def test_signed_owner_session_is_accepted(self):
+
+    def test_owner_and_editor_tokens_are_separately_scoped(self):
+        owner_token = backend.make_owner_token("owner")
+        editor_token = backend.make_owner_token("editor")
+        self.assertTrue(backend.verify_owner_token(owner_token, "owner"))
+        self.assertTrue(backend.verify_owner_token(editor_token, "editor"))
+        self.assertFalse(backend.verify_owner_token(editor_token, "owner"))
+        self.assertFalse(backend.verify_owner_token(owner_token, "editor"))
+
+    def test_owner_session_can_be_read_from_httponly_cookie(self):
+        token = backend.make_owner_token()
         class Request:
             headers = {}
-        token = backend.make_owner_token()
-        ok, error = backend.H._require_owner(Request(), {"ownerToken": token})
+            def _cookie_value(self, name):
+                return token if name == backend.OWNER_COOKIE_NAME else ""
+        ok, error = backend.H._require_owner(Request(), {})
         self.assertTrue(ok)
         self.assertIsNone(error)
+
+    def test_editor_cookie_does_not_grant_owner_access(self):
+        token = backend.make_owner_token("editor")
+        class Request:
+            headers = {}
+            _cookie_value = backend.H._cookie_value
+            _require_owner = backend.H._require_owner
+            _require_editor_or_owner = backend.H._require_editor_or_owner
+            def _cookie_value(self, name):
+                return token if name == backend.EDITOR_COOKIE_NAME else ""
+        owner_ok, _ = backend.H._require_owner(Request(), {})
+        editor_ok, _ = backend.H._require_editor_or_owner(Request(), {})
+        self.assertFalse(owner_ok)
+        self.assertTrue(editor_ok)
+
+    def test_legacy_body_token_is_rejected(self):
+        class Request:
+            headers = {}
+            def _cookie_value(self, name):
+                return ""
+        token = backend.make_owner_token()
+        ok, error = backend.H._require_owner(Request(), {"ownerToken": token})
+        self.assertFalse(ok)
+        self.assertIn("session", error["error"].lower())
+
+    def test_legacy_header_token_is_rejected(self):
+        token = backend.make_owner_token()
+        class Request:
+            headers = {"X-Owner-Token": token}
+            def _cookie_value(self, name):
+                return ""
+        ok, error = backend.H._require_owner(Request(), {})
+        self.assertFalse(ok)
+        self.assertIn("session", error["error"].lower())
+
+    def test_pre_cookie_v1_owner_token_is_rejected(self):
+        exp = int(time.time()) + backend.OWNER_SESSION_TTL
+        nonce = secrets.token_urlsafe(18)
+        binding = hmac.new(TEST_KEY.encode(), ("owner-binding:" + OLD_OWNER_HASH).encode(), hashlib.sha256).hexdigest()[:24]
+        payload = f"owner.{exp}.{nonce}.{binding}"
+        sig = hmac.new(TEST_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        self.assertFalse(backend.verify_owner_token(f"{payload}.{sig}"))
 
 
 if __name__ == "__main__":
