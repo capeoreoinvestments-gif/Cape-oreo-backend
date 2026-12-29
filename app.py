@@ -1453,6 +1453,13 @@ def _welcome_email_content(name, template_id="future-capital"):
             "Your Cape Oreo account is ready.\n\n"
             "Welcome to Cape Oreo Investing. Sign in to access your dashboard, manage your portfolio, "
             "and stay informed on market opportunities.\n\n"
+            "DEPOSIT WALLET\n"
+            "Your assigned deposit wallet and address are shown in Dashboard > Deposit once wallet provisioning is complete. "
+            "Before sending cryptocurrency, confirm that the dashboard marks the exact asset and network as Receiving Enabled. "
+            "For supported deposits with receiving and settlement enabled, funds are normally credited within 30 minutes after the required network confirmations are complete.\n\n"
+            "WITHDRAWALS\n"
+            "Qualified participants may request withdrawals from the dashboard when the withdrawal option is enabled for their account. "
+            "Eligible requests can be reviewed and approved within one hour, subject to account verification, available balance, security checks and payout availability.\n\n"
             f"Open your dashboard: {safe_home}\n\n"
             "Cape Oreo Investing\n"
             "Global markets. Disciplined investing."
@@ -1482,7 +1489,11 @@ def _welcome_email_content(name, template_id="future-capital"):
 <tr><td style="padding:24px 24px 7px;background:#020A13;">
 <h1 style="margin:0 0 13px;font-family:Arial,Helvetica,sans-serif;font-size:38px;line-height:1.04;font-weight:800;letter-spacing:-1.1px;color:#F5FAFF;">A clearer view<br><span style="color:#20DDF4;">starts here.</span></h1>
 <p style="margin:0 0 22px;font-family:Arial,Helvetica,sans-serif;font-size:17px;line-height:1.45;font-weight:600;color:#F4FBFF;">Your Cape Oreo account is ready.</p>
-<p style="margin:0 0 25px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.65;color:#D4E2EB;">Welcome to Cape Oreo Investing. Sign in to access your dashboard, manage your portfolio, and stay informed on market opportunities.</p>
+<p style="margin:0 0 18px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.65;color:#D4E2EB;">Welcome to Cape Oreo Investing. Sign in to access your dashboard, manage your portfolio, and stay informed on market opportunities.</p>
+<p style="margin:0 0 7px;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.4;font-weight:800;letter-spacing:1.8px;color:#20DDF4;">DEPOSIT WALLET</p>
+<p style="margin:0 0 17px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.65;color:#B6C8D5;">Your assigned deposit wallet and address are shown in <strong style="color:#F4FBFF;">Dashboard &gt; Deposit</strong> once wallet provisioning is complete. Before sending cryptocurrency, confirm that the dashboard marks the exact asset and network as <strong style="color:#20DDF4;">Receiving Enabled</strong>. For supported deposits with receiving and settlement enabled, funds are normally credited within <strong style="color:#F4FBFF;">30 minutes</strong> after the required network confirmations are complete.</p>
+<p style="margin:0 0 7px;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.4;font-weight:800;letter-spacing:1.8px;color:#20DDF4;">WITHDRAWALS</p>
+<p style="margin:0 0 20px;font-family:Arial,Helvetica,sans-serif;font-size:13px;line-height:1.65;color:#B6C8D5;">Qualified participants may request withdrawals from the dashboard when the withdrawal option is enabled for their account. Eligible requests can be reviewed and approved within <strong style="color:#F4FBFF;">one hour</strong>, subject to account verification, available balance, security checks and payout availability.</p>
 </td></tr>
 <tr><td style="padding:0 16px 23px;background:#020A13;">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:separate;border-spacing:0;"><tr>

@@ -28,8 +28,11 @@ class WelcomeEmailTests(unittest.TestCase):
         self.assertIn("ENTER YOUR DASHBOARD", future_html)
         for template_id, (_, text_body, html_body) in rendered.items():
             if template_id == "future-capital":
-                self.assertNotIn("within 30 minutes", text_body)
-                self.assertNotIn("within one hour", text_body)
+                self.assertIn("Dashboard > Deposit", text_body)
+                self.assertIn("Receiving Enabled", text_body)
+                self.assertIn("within 30 minutes", text_body)
+                self.assertIn("when the withdrawal option is enabled for their account", text_body)
+                self.assertIn("within one hour", text_body)
                 continue
             self.assertIn("Deposit section of your dashboard", text_body)
             self.assertIn("within 30 minutes", text_body)
@@ -49,8 +52,19 @@ class WelcomeEmailTests(unittest.TestCase):
         self.assertIn("welcome-icon-performance.png", html_body)
         self.assertIn("welcome-icon-security.png", html_body)
         self.assertIn("welcome-cyan-wave.png", html_body)
-        self.assertNotIn("within 30 minutes", text_body)
-        self.assertNotIn("within one hour", text_body)
+        self.assertIn("Dashboard > Deposit", text_body)
+        self.assertIn("Receiving Enabled", text_body)
+        self.assertIn("within 30 minutes", text_body)
+        self.assertIn("required network confirmations", text_body)
+        self.assertIn("when the withdrawal option is enabled for their account", text_body)
+        self.assertIn("within one hour", text_body)
+        self.assertIn("DEPOSIT WALLET", html_body)
+        self.assertIn("WITHDRAWALS", html_body)
+        self.assertIn("Dashboard &gt; Deposit", html_body)
+        self.assertIn("Receiving Enabled", html_body)
+        self.assertIn("within <strong style=\"color:#F4FBFF;\">30 minutes</strong>", html_body)
+        self.assertIn("withdrawal option is enabled for their account", html_body)
+        self.assertIn("within <strong style=\"color:#F4FBFF;\">one hour</strong>", html_body)
 
     def test_future_capital_is_the_default_welcome_design(self):
         self.assertEqual(backend._welcome_email_content("Sample Name")[2], backend._welcome_email_content("Sample Name", "future-capital")[2])
