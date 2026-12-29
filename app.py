@@ -515,6 +515,7 @@ def init_db():
       id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT, password_hash TEXT NOT NULL,
       plan TEXT DEFAULT 'Growth', referral_code TEXT, referred_by TEXT,
       status TEXT DEFAULT 'Success', email_verified INTEGER DEFAULT 0, session_version INTEGER NOT NULL DEFAULT 0,
+      first_login_at TEXT,
       terms_accepted INTEGER DEFAULT 0, age_confirmed INTEGER DEFAULT 0, jurisdiction TEXT,
       created_at TEXT, updated_at TEXT
     );
@@ -610,10 +611,16 @@ def init_db():
         ("withdrawals", "verification_note", "TEXT"),
         ("withdrawals", "verified_by_owner", "INTEGER DEFAULT 0"),
         ("users", "session_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "first_login_at", "TEXT"),
     ):
         _existing_cols = {r["column_name"] for r in db.execute("SELECT column_name FROM information_schema.columns WHERE table_schema='public' AND table_name=?", (_table,)).fetchall()}
         if _column not in _existing_cols:
             db.execute(f"ALTER TABLE {_table} ADD COLUMN {_column} {_definition}")
+            if _table == "users" and _column == "first_login_at":
+                # Existing accounts were already handled by the registration-era
+                # welcome flow. Mark them as legacy so they do not receive a
+                # duplicate welcome email on their next login after this release.
+                db.execute("UPDATE users SET first_login_at=COALESCE(created_at,?) WHERE first_login_at IS NULL", (now_iso(),))
     db.commit()
     # Apply the additive Fystack Bitcoin foundation migration at startup.
     # All objects are IF NOT EXISTS / ADD COLUMN IF NOT EXISTS and the
@@ -1296,8 +1303,8 @@ def _verification_email_content(name, link):
     subject = "Verify your Cape Oreo account"
     text_body = (
         f"Hello {greeting_name},\n\n"
-        "Welcome to Cape Oreo Investing.\n\n"
-        "Thank you for creating an account. To complete your registration and activate your account, "
+        "Thank you for creating an account with Cape Oreo Investing.\n\n"
+        "To complete your registration and activate your account, "
         "please verify your email address using the button below.\n\n"
         f"Verify my email address: {link}\n\n"
         "Your verification link expires in 24 hours and can only be used once.\n\n"
@@ -1325,8 +1332,7 @@ def _verification_email_content(name, link):
 <tr><td style="padding:28px 28px 10px;">
 <h1 style="margin:0 0 20px;font-size:28px;line-height:1.25;font-weight:700;color:#111111;">Verify your email address</h1>
 <p style="margin:0 0 18px;font-size:18px;line-height:1.55;color:#202020;">Hello {safe_name},</p>
-<p style="margin:0 0 18px;font-size:18px;line-height:1.55;color:#202020;">Welcome to Cape Oreo Investing.</p>
-<p style="margin:0 0 24px;font-size:17px;line-height:1.6;color:#202020;">Thank you for creating an account. To complete your registration and activate your account, please verify your email address using the button below.</p>
+<p style="margin:0 0 24px;font-size:17px;line-height:1.6;color:#202020;">Thank you for creating an account with Cape Oreo Investing. To complete your registration and activate your account, please verify your email address using the button below.</p>
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;">
 <tr><td align="center" bgcolor="#e9eefc" style="border-radius:14px;padding:18px 16px;">
 <a href="{safe_link}" style="display:block;color:#111111;text-decoration:none;font-size:19px;line-height:1.35;font-weight:700;">Verify my email address</a>
@@ -1394,7 +1400,7 @@ WELCOME_EMAIL_TEMPLATES = {
 
 
 def _welcome_email_content(name, template_id="signature-gold"):
-    """Return the independent post-registration welcome email in the selected style."""
+    """Return the welcome email sent after the first successful verified sign-in."""
     if template_id not in WELCOME_EMAIL_TEMPLATES:
         raise ValueError("Unsupported welcome email style")
     style = WELCOME_EMAIL_TEMPLATES[template_id]
@@ -1404,9 +1410,8 @@ def _welcome_email_content(name, template_id="signature-gold"):
     subject = "Welcome to Cape Oreo Investing"
     text_body = (
         f"Hello {greeting_name},\n\n"
-        "Welcome to Cape Oreo Investing. We're glad you've registered.\n\n"
-        "Your registration has been received. Please look for a separate email titled "
-        "'Verify your Cape Oreo account'. Verify your email address before signing in.\n\n"
+        "Your email address has been verified and your first sign-in is complete. "
+        "Welcome to Cape Oreo Investing. We're glad to have you with us.\n\n"
         f"Explore Cape Oreo Investing: {safe_home}\n\n"
         "Once your deposit wallet has been assigned to your account, you can find its deposit address in the Deposit section of your dashboard. "
         "After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within 30 minutes. "
@@ -1439,8 +1444,7 @@ def _welcome_email_content(name, template_id="signature-gold"):
 <p style="margin:0 0 12px;font-size:13px;line-height:1.4;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:{accent};">A warm welcome</p>
 <h1 style="margin:0 0 20px;font-size:30px;line-height:1.22;font-weight:700;color:{ink};">Welcome to Cape Oreo Investing.</h1>
 <p style="margin:0 0 16px;font-size:17px;line-height:1.6;color:{ink};">Hello {safe_name},</p>
-<p style="margin:0 0 16px;font-size:16px;line-height:1.7;color:{muted};">Thank you for registering. We're pleased to welcome you to Cape Oreo Investing.</p>
-<p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your registration has been received. Please look for a separate email titled <strong style="color:{ink};">Verify your Cape Oreo account</strong>. Your email address must be verified before you can sign in.</p>
+<p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your email address has been verified and your first sign-in is complete. We're pleased to welcome you to Cape Oreo Investing.</p>
 <h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Your deposit wallet</h2>
 <p style="margin:0 0 16px;font-size:15px;line-height:1.7;color:{muted};">Once your deposit wallet has been assigned to your account, you can find its deposit address in the <strong style="color:{ink};">Deposit</strong> section of your dashboard. After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within <strong style="color:{ink};">30 minutes</strong>. Timing can vary with network congestion or additional security checks.</p>
 <h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Withdrawals</h2>
@@ -1458,8 +1462,25 @@ def _welcome_email_content(name, template_id="signature-gold"):
     return subject, text_body, html_body
 
 
+def _claim_first_login(email):
+    """Atomically record the first successful, verified sign-in for one account."""
+    db = get_db()
+    try:
+        row = db.execute(
+            "UPDATE users SET first_login_at=? WHERE email=? AND first_login_at IS NULL AND email_verified=1 AND status='Success' RETURNING name",
+            (now_iso(), str(email or "").strip().lower()),
+        ).fetchone()
+        db.commit()
+        return row
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _send_welcome_email(to, name):
-    """Send only after an owner activates a template; never affect registration on mail failure."""
+    """Send only after the first verified sign-in, when an owner activates a template."""
     try:
         if _owner_setting_get("welcome_email_active") != "1":
             return {"email_sent": False, "attempted": False, "provider": "not_sent", "reason": "Welcome email is not activated."}
@@ -5352,7 +5373,7 @@ class H(BaseHTTPRequestHandler):
                         if _db: _db.close()
                     except Exception: pass
                 self._audit("owner", "welcome_email_activated" if _active else "welcome_email_deactivated", _template_id, "Welcome email style %s; active=%s" % (_template_id, _active), self._ip())
-                return self._json(200, {"ok": True, "active": _active, "template_id": _template_id, "template_name": WELCOME_EMAIL_TEMPLATES[_template_id]["name"], "message": "Welcome email activated for new registrations." if _active else "Welcome emails deactivated."})
+                return self._json(200, {"ok": True, "active": _active, "template_id": _template_id, "template_name": WELCOME_EMAIL_TEMPLATES[_template_id]["name"], "message": "Welcome email activated for first verified sign-ins." if _active else "Welcome emails deactivated."})
             # Fix 6: SMTP test (owner) - sends test email to SUPPORT_EMAIL
             if path == "/api/email/test" and method == "POST":
                 _ok, _err = self._require_owner(body)
@@ -6714,15 +6735,12 @@ class H(BaseHTTPRequestHandler):
         link = f"{FRONTEND_URL.rstrip('/')}/verify-email.html#token={urllib.parse.quote(token)}"
         em = _send_verification_email(email, name, link)
         _log_email_delivery("verification_registration", em)
-        welcome_em = _send_welcome_email(email, name)
-        if welcome_em.get("attempted"):
-            _log_email_delivery("welcome_registration", welcome_em)
         if status == "Success":
             # Zero ledger entry so balances compute to 0.00 everywhere
             add_ledger(email, "deposit", 0, "Account created", created_by="system")
         try: self._audit(email, "register", email, f"Registered plan {plan} ref {ref_by}", ip)
         except Exception: pass
-        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "welcome_email_sent": bool(welcome_em.get("email_sent")), "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
+        return self._json(201, {"ok": True, "email": email, "status": status, "referral_code": code, "email_sent": em.get("email_sent"), "email_note": em.get("reason",""), "welcome_email_sent": False, "message": "Account created. Verification email sent." if em.get("email_sent") else "Account created, but verification email delivery could not be confirmed. Check the inbox and spam folder; resend verification if it is missing."})
 
     def _login(self, body):
         ip = self._ip()
@@ -6763,6 +6781,17 @@ class H(BaseHTTPRequestHandler):
         if row["status"] == "Deactivated": return self._json(403, {"error": "This account is temporarily deactivated. Contact support."})
         if row["status"] in ("Pending", "Rejected"): return self._json(403, {"error": "This account is inactive. Contact support."})
         token = make_token(email, int(row["session_version"] or 0))
+        # Claim the first successful, verified sign-in atomically. Concurrent login
+        # requests can only claim the welcome trigger once; email failure never
+        # blocks authentication or changes the account's stored investment plan.
+        try:
+            _first_login = _claim_first_login(email)
+            if _first_login:
+                _welcome = _send_welcome_email(email, _first_login["name"] or row["name"])
+                if _welcome.get("attempted"):
+                    _log_email_delivery("welcome_first_sign_in", _welcome)
+        except Exception:
+            _log_email_delivery("welcome_first_sign_in", {"email_sent": False, "provider": "internal", "reason": "First-sign-in welcome processing failed."})
         return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
