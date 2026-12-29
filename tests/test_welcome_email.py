@@ -8,24 +8,52 @@ import app as backend
 
 
 class WelcomeEmailTests(unittest.TestCase):
-    def test_three_templates_render_the_same_subject_with_distinct_designs(self):
+    def test_four_templates_render_the_same_subject_with_distinct_designs(self):
         rendered = {
             template_id: backend._welcome_email_content("Sample Name", template_id)
             for template_id in backend.WELCOME_EMAIL_TEMPLATES
         }
-        self.assertEqual(len(rendered), 3)
+        self.assertEqual(len(rendered), 4)
         self.assertTrue(all(value[0] == "Welcome to Cape Oreo Investing" for value in rendered.values()))
-        self.assertEqual(len({value[2] for value in rendered.values()}), 3)
+        self.assertEqual(len({value[2] for value in rendered.values()}), 4)
         self.assertIn("first sign-in is complete", rendered["signature-gold"][1])
         self.assertNotIn("Verify your Cape Oreo account", rendered["signature-gold"][1])
         self.assertIn("first sign-in is complete", rendered["institutional-blue"][2])
         self.assertIn("Open Your Dashboard", rendered["warm-neutral"][2])
-        for _, text_body, html_body in rendered.values():
+        future_html = rendered["future-capital"][2]
+        self.assertIn("A clearer view", future_html)
+        self.assertIn("Global markets. Disciplined investing.", future_html)
+        self.assertIn("#20DDF4", future_html)
+        self.assertIn("CAPE OREO", future_html)
+        self.assertIn("ENTER YOUR DASHBOARD", future_html)
+        for template_id, (_, text_body, html_body) in rendered.items():
+            if template_id == "future-capital":
+                self.assertNotIn("within 30 minutes", text_body)
+                self.assertNotIn("within one hour", text_body)
+                continue
             self.assertIn("Deposit section of your dashboard", text_body)
             self.assertIn("within 30 minutes", text_body)
             self.assertIn("within one hour", text_body)
             self.assertIn("Deposit</strong> section of your dashboard", html_body)
             self.assertIn("within <strong style=", html_body)
+
+    def test_future_capital_matches_approved_site_brand_and_email_layout(self):
+        subject, text_body, html_body = backend._welcome_email_content("Sample Name", "future-capital")
+        self.assertEqual(subject, "Welcome to Cape Oreo Investing")
+        self.assertIn("Your Cape Oreo account is ready.", text_body)
+        for content in ["A clearer view", "starts here.", "Your Cape Oreo account is ready.", "Your<br>Investments", "Performance<br>Insights", "Account<br>Security", "ENTER YOUR DASHBOARD", "Global markets. Disciplined investing."]:
+            self.assertIn(content, html_body)
+        self.assertIn("cape-oreo-site-mark.png", html_body)
+        self.assertIn("welcome-global-globe-email.png", html_body)
+        self.assertIn("welcome-icon-investments.png", html_body)
+        self.assertIn("welcome-icon-performance.png", html_body)
+        self.assertIn("welcome-icon-security.png", html_body)
+        self.assertIn("welcome-cyan-wave.png", html_body)
+        self.assertNotIn("within 30 minutes", text_body)
+        self.assertNotIn("within one hour", text_body)
+
+    def test_future_capital_is_the_default_welcome_design(self):
+        self.assertEqual(backend._welcome_email_content("Sample Name")[2], backend._welcome_email_content("Sample Name", "future-capital")[2])
 
     def test_welcome_name_is_html_escaped(self):
         _, text_body, html_body = backend._welcome_email_content('<img src=x onerror=alert(1)>', "signature-gold")

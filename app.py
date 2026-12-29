@@ -1396,10 +1396,22 @@ WELCOME_EMAIL_TEMPLATES = {
         "button_ink": "#FFFFFF",
         "border": "#E5DCCB",
     },
+    "future-capital": {
+        "name": "Future Capital",
+        "description": "A futuristic midnight-navy experience with electric-cyan accents, orbital detailing and a global-markets motif.",
+        "background": "#050B15",
+        "surface": "#081827",
+        "accent": "#20DDF4",
+        "ink": "#F4FBFF",
+        "muted": "#B6C8D5",
+        "button": "#20DDF4",
+        "button_ink": "#03111B",
+        "border": "#16465C",
+    },
 }
 
 
-def _welcome_email_content(name, template_id="signature-gold"):
+def _welcome_email_content(name, template_id="future-capital"):
     """Return the welcome email sent after the first successful verified sign-in."""
     if template_id not in WELCOME_EMAIL_TEMPLATES:
         raise ValueError("Unsupported welcome email style")
@@ -1429,36 +1441,110 @@ def _welcome_email_content(name, template_id="signature-gold"):
     button = style["button"]
     button_ink = style["button_ink"]
     border = style["border"]
-    html_body = f"""<!doctype html>
+    if template_id == "future-capital":
+        asset_base = str(FRONTEND_URL or "https://1investor.capeoreoinvestments.workers.dev").rstrip("/") + "/assets/"
+        logo_src = html.escape(asset_base + "cape-oreo-site-mark.png", quote=True)
+        globe_src = html.escape(asset_base + "welcome-global-globe-email.png", quote=True)
+        wave_src = html.escape(asset_base + "welcome-cyan-wave.png", quote=True)
+        investments_src = html.escape(asset_base + "welcome-icon-investments.png", quote=True)
+        performance_src = html.escape(asset_base + "welcome-icon-performance.png", quote=True)
+        security_src = html.escape(asset_base + "welcome-icon-security.png", quote=True)
+        text_body = (
+            "Your Cape Oreo account is ready.\n\n"
+            "Welcome to Cape Oreo Investing. Sign in to access your dashboard, manage your portfolio, "
+            "and stay informed on market opportunities.\n\n"
+            f"Open your dashboard: {safe_home}\n\n"
+            "Cape Oreo Investing\n"
+            "Global markets. Disciplined investing."
+        )
+        html_body = f"""<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Welcome to Cape Oreo Investing</title></head>
-<body style="margin:0;padding:28px 12px;background:{bg};font-family:Arial,Helvetica,sans-serif;color:{ink};">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr><td align="center">
-<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background:{surface};border:1px solid {border};border-radius:18px;border-collapse:separate;overflow:hidden;">
-<tr><td align="center" style="padding:32px 26px 24px;background:{surface};">
-<div style="font-size:29px;line-height:1.15;font-weight:800;letter-spacing:1.4px;color:{ink};">CAPE OREO</div>
-<div style="padding-top:7px;font-size:14px;line-height:1.3;font-weight:700;letter-spacing:3px;color:{accent};">INVESTING</div>
-<div style="margin:19px auto 0;width:64px;height:2px;background:{accent};font-size:1px;line-height:1px;">&nbsp;</div>
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="supported-color-schemes" content="dark">
+<title>Welcome to Cape Oreo Investing</title>
+</head>
+<body style="margin:0;padding:0;background:#020617;font-family:Arial,Helvetica,sans-serif;color:#F4FBFF;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#020617" style="width:100%;background:#020617;border-collapse:collapse;"><tr><td align="center" style="padding:0 8px;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#020A13" style="width:100%;max-width:620px;background:#020A13;border-collapse:collapse;">
+<tr><td style="padding:9px 0 0;background:#020A13;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:collapse;"><tr>
+<td width="47%" valign="top" style="width:47%;padding:12px 0 8px 18px;background:#020A13;">
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr>
+<td width="42" valign="middle" style="width:42px;padding:0 8px 0 0;"><img src="{logo_src}" width="42" height="42" alt="Cape Oreo" style="display:block;width:42px;height:42px;border:0;outline:none;text-decoration:none;"></td>
+<td valign="middle" style="padding:0;"><div style="font-family:Arial,Helvetica,sans-serif;font-size:17px;line-height:1.1;font-weight:800;letter-spacing:.25px;color:#F7FBFF;white-space:nowrap;">CAPE OREO</div><div style="padding-top:5px;font-family:Arial,Helvetica,sans-serif;font-size:9px;line-height:1.2;font-weight:800;letter-spacing:3px;color:#00E5FF;">INVESTING</div></td>
+</tr></table>
+</td>
+<td width="53%" align="right" valign="top" style="width:53%;padding:0;background:#020A13;"><img src="{globe_src}" width="250" alt="Glowing cyan global markets globe" style="display:block;width:100%;max-width:250px;height:auto;border:0;outline:none;text-decoration:none;"></td>
+</tr></table>
 </td></tr>
-<tr><td style="padding:26px 30px 10px;">
-<p style="margin:0 0 12px;font-size:13px;line-height:1.4;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:{accent};">A warm welcome</p>
-<h1 style="margin:0 0 20px;font-size:30px;line-height:1.22;font-weight:700;color:{ink};">Welcome to Cape Oreo Investing.</h1>
-<p style="margin:0 0 16px;font-size:17px;line-height:1.6;color:{ink};">Hello {safe_name},</p>
-<p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your email address has been verified and your first sign-in is complete. We're pleased to welcome you to Cape Oreo Investing.</p>
-<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Your deposit wallet</h2>
-<p style="margin:0 0 16px;font-size:15px;line-height:1.7;color:{muted};">Once your deposit wallet has been assigned to your account, you can find its deposit address in the <strong style="color:{ink};">Deposit</strong> section of your dashboard. After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within <strong style="color:{ink};">30 minutes</strong>. Timing can vary with network congestion or additional security checks.</p>
-<h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Withdrawals</h2>
-<p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:{muted};">You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within <strong style="color:{ink};">one hour</strong>, subject to account verification, available balance, security checks and network conditions.</p>
-<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 24px;border-collapse:separate;"><tr><td align="center" bgcolor="{button}" style="border-radius:999px;padding:15px 24px;"><a href="{safe_home}" style="display:inline-block;color:{button_ink};text-decoration:none;font-size:15px;line-height:1.3;font-weight:700;">Open Your Dashboard</a></td></tr></table>
-<p style="margin:0 0 24px;font-size:14px;line-height:1.65;color:{muted};">Explore market information and account tools at your own pace. Market information is general information, not personal investment advice.</p>
+<tr><td style="padding:0 24px 0;background:#020A13;"><div style="width:38px;height:3px;background:#20DDF4;font-size:1px;line-height:1px;">&nbsp;</div></td></tr>
+<tr><td style="padding:24px 24px 7px;background:#020A13;">
+<h1 style="margin:0 0 13px;font-family:Arial,Helvetica,sans-serif;font-size:38px;line-height:1.04;font-weight:800;letter-spacing:-1.1px;color:#F5FAFF;">A clearer view<br><span style="color:#20DDF4;">starts here.</span></h1>
+<p style="margin:0 0 22px;font-family:Arial,Helvetica,sans-serif;font-size:17px;line-height:1.45;font-weight:600;color:#F4FBFF;">Your Cape Oreo account is ready.</p>
+<p style="margin:0 0 25px;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.65;color:#D4E2EB;">Welcome to Cape Oreo Investing. Sign in to access your dashboard, manage your portfolio, and stay informed on market opportunities.</p>
 </td></tr>
-<tr><td style="padding:0 30px;"><div style="height:1px;background:{border};font-size:1px;line-height:1px;">&nbsp;</div></td></tr>
-<tr><td align="center" style="padding:22px 26px 28px;">
-<p style="margin:0 0 7px;font-size:14px;line-height:1.5;font-weight:700;color:{ink};">Cape Oreo Investing</p>
-<p style="margin:0;font-size:13px;line-height:1.5;color:{muted};">Clear information. Informed decisions.</p>
+<tr><td style="padding:0 16px 23px;background:#020A13;">
+<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;border-collapse:separate;border-spacing:0;"><tr>
+<td width="33.33%" align="center" valign="top" style="width:33.33%;padding:11px 4px 12px;border:1px solid #164A62;border-radius:12px;background:#041522;">
+<img src="{investments_src}" width="34" height="34" alt="" style="display:block;width:34px;height:34px;margin:0 auto 8px;border:0;"><div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.35;font-weight:600;color:#F4FBFF;">Your<br>Investments</div>
+</td>
+<td width="8" style="width:8px;font-size:1px;line-height:1px;">&nbsp;</td>
+<td width="33.33%" align="center" valign="top" style="width:33.33%;padding:11px 4px 12px;border:1px solid #164A62;border-radius:12px;background:#041522;">
+<img src="{performance_src}" width="34" height="34" alt="" style="display:block;width:34px;height:34px;margin:0 auto 8px;border:0;"><div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.35;font-weight:600;color:#F4FBFF;">Performance<br>Insights</div>
+</td>
+<td width="8" style="width:8px;font-size:1px;line-height:1px;">&nbsp;</td>
+<td width="33.33%" align="center" valign="top" style="width:33.33%;padding:11px 4px 12px;border:1px solid #164A62;border-radius:12px;background:#041522;">
+<img src="{security_src}" width="34" height="34" alt="" style="display:block;width:34px;height:34px;margin:0 auto 8px;border:0;"><div style="font-family:Arial,Helvetica,sans-serif;font-size:12px;line-height:1.35;font-weight:600;color:#F4FBFF;">Account<br>Security</div>
+</td>
+</tr></table>
 </td></tr>
+<tr><td align="center" style="padding:0 24px 23px;background:#020A13;">
+<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto;border-collapse:separate;"><tr><td align="center" bgcolor="#20DDF4" style="background:#20DDF4;border-radius:9px;padding:15px 24px;">
+<a href="{safe_home}" style="display:inline-block;font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.25;font-weight:800;letter-spacing:.15px;color:#03111B;text-decoration:none;white-space:nowrap;">ENTER YOUR DASHBOARD&nbsp;&nbsp; &#8594;</a>
+</td></tr></table>
+</td></tr>
+<tr><td align="center" style="padding:0 24px 0;background:#020A13;">
+<div style="height:1px;background:#16445B;font-size:1px;line-height:1px;">&nbsp;</div>
+</td></tr>
+<tr><td align="center" style="padding:15px 20px 0;background:#020A13;">
+<p style="margin:0 0 6px;font-family:Arial,Helvetica,sans-serif;font-size:10px;line-height:1.5;font-weight:800;letter-spacing:3px;color:#EAF7FC;">CAPE OREO INVESTING</p>
+<p style="margin:0;font-family:Arial,Helvetica,sans-serif;font-size:11px;line-height:1.55;font-style:italic;color:#B8D1DE;">Global markets. Disciplined investing.</p>
+</td></tr>
+<tr><td align="center" style="padding:0;background:#020A13;"><img src="{wave_src}" width="620" alt="" style="display:block;width:100%;max-width:620px;height:auto;border:0;outline:none;text-decoration:none;"></td></tr>
 </table></td></tr></table>
 </body></html>"""
+    else:
+        html_body = f"""<!doctype html>
+    <html lang="en">
+    <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Welcome to Cape Oreo Investing</title></head>
+    <body style="margin:0;padding:28px 12px;background:{bg};font-family:Arial,Helvetica,sans-serif;color:{ink};">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-collapse:collapse;"><tr><td align="center">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="width:100%;max-width:640px;background:{surface};border:1px solid {border};border-radius:18px;border-collapse:separate;overflow:hidden;">
+    <tr><td align="center" style="padding:32px 26px 24px;background:{surface};">
+    <div style="font-size:29px;line-height:1.15;font-weight:800;letter-spacing:1.4px;color:{ink};">CAPE OREO</div>
+    <div style="padding-top:7px;font-size:14px;line-height:1.3;font-weight:700;letter-spacing:3px;color:{accent};">INVESTING</div>
+    <div style="margin:19px auto 0;width:64px;height:2px;background:{accent};font-size:1px;line-height:1px;">&nbsp;</div>
+    </td></tr>
+    <tr><td style="padding:26px 30px 10px;">
+    <p style="margin:0 0 12px;font-size:13px;line-height:1.4;font-weight:700;letter-spacing:1.8px;text-transform:uppercase;color:{accent};">A warm welcome</p>
+    <h1 style="margin:0 0 20px;font-size:30px;line-height:1.22;font-weight:700;color:{ink};">Welcome to Cape Oreo Investing.</h1>
+    <p style="margin:0 0 16px;font-size:17px;line-height:1.6;color:{ink};">Hello {safe_name},</p>
+    <p style="margin:0 0 18px;font-size:16px;line-height:1.7;color:{muted};">Your email address has been verified and your first sign-in is complete. We're pleased to welcome you to Cape Oreo Investing.</p>
+    <h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Your deposit wallet</h2>
+    <p style="margin:0 0 16px;font-size:15px;line-height:1.7;color:{muted};">Once your deposit wallet has been assigned to your account, you can find its deposit address in the <strong style="color:{ink};">Deposit</strong> section of your dashboard. After a crypto deposit is received and the required blockchain network confirmations are completed, it is normally credited to your account within <strong style="color:{ink};">30 minutes</strong>. Timing can vary with network congestion or additional security checks.</p>
+    <h2 style="margin:22px 0 9px;font-size:19px;line-height:1.35;color:{ink};">Withdrawals</h2>
+    <p style="margin:0 0 22px;font-size:15px;line-height:1.7;color:{muted};">You can also submit a withdrawal request from your dashboard. Withdrawal requests can be reviewed and approved within <strong style="color:{ink};">one hour</strong>, subject to account verification, available balance, security checks and network conditions.</p>
+    <table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:0 auto 24px;border-collapse:separate;"><tr><td align="center" bgcolor="{button}" style="border-radius:999px;padding:15px 24px;"><a href="{safe_home}" style="display:inline-block;color:{button_ink};text-decoration:none;font-size:15px;line-height:1.3;font-weight:700;">Open Your Dashboard</a></td></tr></table>
+    <p style="margin:0 0 24px;font-size:14px;line-height:1.65;color:{muted};">Explore market information and account tools at your own pace. Market information is general information, not personal investment advice.</p>
+    </td></tr>
+    <tr><td style="padding:0 30px;"><div style="height:1px;background:{border};font-size:1px;line-height:1px;">&nbsp;</div></td></tr>
+    <tr><td align="center" style="padding:22px 26px 28px;">
+    <p style="margin:0 0 7px;font-size:14px;line-height:1.5;font-weight:700;color:{ink};">Cape Oreo Investing</p>
+    <p style="margin:0;font-size:13px;line-height:1.5;color:{muted};">Clear information. Informed decisions.</p>
+    </td></tr>
+    </table></td></tr></table>
+    </body></html>"""
     return subject, text_body, html_body
 
 
@@ -1484,7 +1570,7 @@ def _send_welcome_email(to, name):
     try:
         if _owner_setting_get("welcome_email_active") != "1":
             return {"email_sent": False, "attempted": False, "provider": "not_sent", "reason": "Welcome email is not activated."}
-        template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
+        template_id = _owner_setting_get("welcome_email_template") or "future-capital"
         subject, text_body, html_body = _welcome_email_content(name, template_id)
         result = send_email(to, subject, text_body, html_body=html_body)
         result["attempted"] = True
@@ -5335,7 +5421,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/owner/welcome-email/preview" and method == "GET":
                 _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
-                _template_id = str((query.get("template_id") or ["signature-gold"])[0] or "signature-gold")
+                _template_id = str((query.get("template_id") or ["future-capital"])[0] or "future-capital")
                 try:
                     _subject, _text_body, _html_body = _welcome_email_content("Sample Name", _template_id)
                 except ValueError as exc:
@@ -5344,8 +5430,8 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/owner/welcome-email" and method == "GET":
                 _ok, _err = self._require_owner({})
                 if not _ok: return self._json(401, _err)
-                _template_id = _owner_setting_get("welcome_email_template") or "signature-gold"
-                if _template_id not in WELCOME_EMAIL_TEMPLATES: _template_id = "signature-gold"
+                _template_id = _owner_setting_get("welcome_email_template") or "future-capital"
+                if _template_id not in WELCOME_EMAIL_TEMPLATES: _template_id = "future-capital"
                 return self._json(200, {"ok": True, "active": _owner_setting_get("welcome_email_active") == "1", "template_id": _template_id, "templates": [{"id": _key, "name": _value["name"], "description": _value["description"]} for _key, _value in WELCOME_EMAIL_TEMPLATES.items()]})
             if path == "/api/owner/welcome-email" and method == "POST":
                 _ok, _err = self._require_owner(body)
@@ -5353,7 +5439,7 @@ class H(BaseHTTPRequestHandler):
                 _template_id = str(body.get("template_id", "") or "").strip()
                 _active = body.get("active")
                 if _template_id not in WELCOME_EMAIL_TEMPLATES:
-                    return self._json(400, {"ok": False, "error": "Choose one of the three available welcome email styles."})
+                    return self._json(400, {"ok": False, "error": "Choose one of the four available welcome email styles."})
                 if not isinstance(_active, bool):
                     return self._json(400, {"ok": False, "error": "active must be true or false."})
                 _db = None
