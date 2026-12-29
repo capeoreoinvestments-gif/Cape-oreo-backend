@@ -1284,6 +1284,103 @@ def list_account_transactions(email, limit=100):
     transactions.sort(key=lambda item: str(item.get("date") or ""), reverse=True)
     return transactions[:limit]
 
+def _tier_duration_days(db, plan_name):
+    """Read the duration of the customer's saved tier from the active published plans."""
+    plan_name = str(plan_name or "").strip()
+    if not plan_name:
+        return None
+    duration = ""
+    try:
+        row = db.execute(
+            "SELECT duration FROM plans WHERE LOWER(name)=LOWER(?) AND active=1 LIMIT 1",
+            (plan_name,),
+        ).fetchone()
+        duration = str(row["duration"] or "") if row else ""
+    except Exception:
+        duration = ""
+    if not duration:
+        # Compatibility fallback for installations where the settings snapshot
+        # exists before the canonical plans table has been republished.
+        try:
+            row = db.execute(
+                "SELECT data FROM collections WHERE collection='cape-oreo-editor-settings' ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            snapshot = json.loads(row["data"] or "{}").get("value", {}) if row else {}
+            for plan in snapshot.get("editorPlans", []) if isinstance(snapshot, dict) else []:
+                if isinstance(plan, dict) and str(plan.get("name", "")).strip().casefold() == plan_name.casefold():
+                    duration = str(plan.get("duration") or "")
+                    break
+        except Exception:
+            duration = ""
+    match = re.search(r"\b(\d+)\s*days?\b", duration, re.IGNORECASE)
+    if not match:
+        return None
+    days = int(match.group(1))
+    return days if 1 <= days <= 3650 else None
+
+
+def _first_credited_balance_at(db, email, user_id):
+    """Find the earliest real positive deposit/top-up credit across all account ledgers."""
+    queries = [
+        (
+            "SELECT MIN(created_at) AS first_at FROM ledger_entries "
+            "WHERE LOWER(email)=LOWER(?) AND type IN ('deposit','admin_credit') "
+            "AND amount > 0 AND created_at IS NOT NULL",
+            (str(email or "").strip().lower(),),
+        ),
+    ]
+    if user_id:
+        queries.extend([
+            (
+                "SELECT MIN(created_at) AS first_at FROM bitcoin_ledger_entries "
+                "WHERE user_id=? AND entry_type='credit' AND amount_sats > 0 AND created_at IS NOT NULL",
+                (str(user_id),),
+            ),
+            (
+                "SELECT MIN(created_at) AS first_at FROM crypto_ledger_entries "
+                "WHERE user_id=? AND entry_type='credit' AND amount_base_units > 0 AND created_at IS NOT NULL",
+                (str(user_id),),
+            ),
+        ])
+    candidates = []
+    for sql, params in queries:
+        try:
+            row = db.execute(sql, params).fetchone()
+            raw = row["first_at"] if row else None
+            if not raw:
+                continue
+            value = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            candidates.append(value.astimezone(timezone.utc))
+        except Exception:
+            # Optional crypto ledgers may be absent on older installations. The
+            # legacy account ledger remains usable and does not block sign-in.
+            continue
+    if not candidates:
+        return None
+    first = min(candidates)
+    return first.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _tier_countdown_fields(db, email, user_id, plan_name):
+    """Build the read-only tier countdown from the first posted credit and saved plan."""
+    days = _tier_duration_days(db, plan_name)
+    started_at = _first_credited_balance_at(db, email, user_id)
+    expires_at = None
+    if started_at and days:
+        try:
+            started = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            expires_at = (started + timedelta(days=days)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        except Exception:
+            started_at = None
+    return {
+        "tier_started_at": started_at,
+        "tier_duration_days": days,
+        "tier_expires_at": expires_at,
+    }
+
+
 def add_ledger(email, typ, amount, note="", tx_hash="", created_by="system", db=None):
     own_db = db is None
     db = db or get_db()
@@ -5523,10 +5620,17 @@ class H(BaseHTTPRequestHandler):
             if path == "/api/me" and method == "GET":
                 email = self._auth_email()
                 if not email: return self._json(401, {"error": "Login required"})
-                db = get_db(); row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone(); db.close()
-                if not row: return self._json(404, {"error": "User not found"})
-                if not bool(row["email_verified"]): return self._json(403, {"error": "Email verification required. Verify your email before accessing your account.", "code": "EMAIL_NOT_VERIFIED"})
-                return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
+                db = get_db()
+                row = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+                if not row:
+                    db.close()
+                    return self._json(404, {"error": "User not found"})
+                if not bool(row["email_verified"]):
+                    db.close()
+                    return self._json(403, {"error": "Email verification required. Verify your email before accessing your account.", "code": "EMAIL_NOT_VERIFIED"})
+                tier_countdown = _tier_countdown_fields(db, email, row["id"], row["plan"])
+                db.close()
+                return self._json(200, {"ok": True, "user": {"email": row["email"], "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"], **tier_countdown}, "balances": compute_balances(email)})
             # Settings / wallets - owner only, no bypass
             if path == "/api/owner/mfa/setup" and method == "POST":
                 if rate_limited(self._ip(), "owner_mfa_setup", 5, 900):
@@ -6889,7 +6993,17 @@ class H(BaseHTTPRequestHandler):
                     _log_email_delivery("welcome_first_sign_in", _welcome)
         except Exception:
             _log_email_delivery("welcome_first_sign_in", {"email_sent": False, "provider": "internal", "reason": "First-sign-in welcome processing failed."})
-        return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"]}, "balances": compute_balances(email)})
+        _tier_countdown = {}
+        try:
+            _tier_db = get_db()
+            _tier_countdown = _tier_countdown_fields(_tier_db, email, row["id"], row["plan"])
+            _tier_db.close()
+        except Exception:
+            try:
+                _tier_db.close()
+            except Exception:
+                pass
+        return self._json(200, {"ok": True, "token": token, "user": {"email": email, "name": row["name"], "plan": row["plan"], "status": row["status"], "email_verified": bool(row["email_verified"]), "referral_code": row["referral_code"], **_tier_countdown}, "balances": compute_balances(email)})
 
     def _resend_verification(self, body):
         # Generic response prevents account enumeration. Only unverified accounts
